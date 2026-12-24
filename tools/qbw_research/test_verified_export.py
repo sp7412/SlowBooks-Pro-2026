@@ -5,8 +5,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from verified_export import verified_export, VerificationError
-from qbsynth.qbw.reader import export_sqlite
+try:
+    from qbsynth.qbw.reader import export_sqlite
+except ModuleNotFoundError as exc:
+    if exc.name != "qbsynth":
+        raise
+    raise unittest.SkipTest("optional qbsynth research package is not installed") from exc
+from verified_export import verified_export
 
 
 class ExportTests(unittest.TestCase):
