@@ -621,7 +621,7 @@ const BillsPage = {
             BillsPage.recalc();
             if (carried) BillsPage.lockLines();
         } else {
-            ScanHelper.wire(BillsPage._applyScan, BillsPage._applyScanField, BillsPage._scanFieldTarget);
+            ScanHelper.wire(BillsPage._applyScan, BillsPage._applyScanField, BillsPage._scanFieldTarget, 'bill');
             if (startVendor) {
                 const sel = document.getElementById('bill-vendor');
                 if (sel) { sel.value = String(startVendor); BillsPage.vendorSelected(startVendor); }

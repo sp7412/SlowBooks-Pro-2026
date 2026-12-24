@@ -81,6 +81,7 @@ class OcrReceiptResponse(BaseModel):
     # fields came from the template regardless of the clean gate.
     template_applied: bool = False
     template_fields: list[str] = []
+    bill_review: Optional[dict] = None
 
 
 class OcrAttachRequest(StrictModel):

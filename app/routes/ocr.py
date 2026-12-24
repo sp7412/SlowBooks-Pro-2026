@@ -15,6 +15,7 @@ import logging
 import re
 from datetime import date as date_cls
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
@@ -42,6 +43,7 @@ from app.services import (
     ocr_template_store,
 )
 from app.services.rate_limit import limiter
+from app.services.bill_scan_review import review_bill_scan
 from app.services.settings_service import get_setting_raw
 from app.services.upload_limits import MAX_IMPORT_BYTES, read_limited
 
@@ -88,6 +90,7 @@ async def scan_receipt(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    document_kind: Literal["receipt", "bill"] = "receipt",
 ):
     """Scan a receipt image/PDF, extract fields, store the scan for later
     attachment. Synchronous with a bounded Tesseract call (spec §5.2)."""
@@ -226,6 +229,11 @@ async def scan_receipt(
         raw_text=raw_text[:4000],
         template_applied=template_applied,
         template_fields=template_fields,
+        bill_review=(
+            review_bill_scan(db, extracted, raw_text, multi_page)
+            if document_kind == "bill"
+            else None
+        ),
     )
 
 

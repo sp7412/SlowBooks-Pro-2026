@@ -63,7 +63,7 @@ const ScanHelper = {
         }
     },
 
-    async wire(applyCallback, applyField, fieldTargets) {
+    async wire(applyCallback, applyField, fieldTargets, documentKind = 'receipt') {
         this._scanGen++;  // a new form: a scan still reading for the last one is dropped
         this._applyField = applyField || null;
         this._fieldTargets = fieldTargets || null;
@@ -89,14 +89,14 @@ const ScanHelper = {
         input.addEventListener('change', () => {
             const file = input.files[0];
             if (!file) return;
-            this.scan(file, applyCallback);
+            this.scan(file, applyCallback, documentKind);
             input.value = '';
         });
     },
 
     _scanGen: 0,
 
-    async scan(file, applyCallback) {
+    async scan(file, applyCallback, documentKind = 'receipt') {
         // A scan the form was closed or cancelled during is dropped when it
         // comes back (its stored image deleted), not written into whatever
         // form is open by then.
@@ -109,7 +109,7 @@ const ScanHelper = {
         if (statusEl) { statusEl.textContent = 'Scanning…'; statusEl.style.color = 'var(--gray-600)'; }
         try {
             let resp;
-            try { resp = await API.fetch('/api/ocr/receipt', { method: 'POST', body: fd }); }
+            try { resp = await API.fetch(documentKind === 'bill' ? '/api/ocr/receipt?document_kind=bill' : '/api/ocr/receipt', { method: 'POST', body: fd }); }
             catch (err) { throw new Error("SlowBooks Pro isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro."); }
             if (!resp.ok) throw new Error(await API.responseError(resp, 'Scan failed'));
             const result = await resp.json();
@@ -153,6 +153,17 @@ const ScanHelper = {
             msg = 'Partial: ' + result.partial_reasons.join('; ');
         }
         if (result.multi_page) msg += ' First page scanned.';
+        const review = result.bill_review;
+        if (review) {
+            if (review.printed_due_date) msg += ' Printed due date: ' + review.printed_due_date + '.';
+            if (review.duplicates.length) msg += ' Possible duplicate bill: ' + review.duplicates.map(d => d.number).join(', ') + '.';
+            if (review.account_suggestions.length) {
+                const top = review.account_suggestions[0];
+                msg += ' Suggested account (verify): ' + top.account_name + ' — ' + top.matching_bills
+                    + ' of ' + review.historical_bill_count + ' historical bills; score ' + Math.round(top.confidence * 100) + '/100.';
+            }
+            msg += ' ' + review.warnings.filter(w => !w.startsWith('A bill with')).join(' ');
+        }
         return msg;
     },
 
