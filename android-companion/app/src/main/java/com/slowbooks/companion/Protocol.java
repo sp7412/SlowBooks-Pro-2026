@@ -21,7 +21,9 @@ final class Protocol {
                     || u.getRawUserInfo() != null || u.getRawQuery() != null || u.getRawFragment() != null
                     || !(u.getRawPath().isEmpty() || u.getRawPath().equals("/"))
                     || u.getPort() == 0 || u.getPort() > 65535) throw new IllegalArgumentException();
-            return "https://" + u.getRawAuthority();
+            String authority = u.getHost() + (u.getPort() == -1 ? "" : ":" + u.getPort());
+            if (!authority.equalsIgnoreCase(u.getRawAuthority())) throw new IllegalArgumentException();
+            return "https://" + authority;
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("Enter an HTTPS server address, without a path or credentials.");
         }

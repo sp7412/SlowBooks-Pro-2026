@@ -23,7 +23,7 @@ public final class ProtocolSelfTest {
         for(String bad:new String[]{"http://books.example.com","https://user:pass@books.example.com",
                 "https://books.example.com/path","https://books.example.com?token=x",
                 "https://books.example.com#abc","//books.example.com","https://books.example.com:0",
-                "https://books.example.com:65536","https://books.example.com\nX-Foo: x"})reject(()->Protocol.origin(bad));
+                "https://books.example.com:65536","https://books.example.com:","https://books.example.com\nX-Foo: x"})reject(()->Protocol.origin(bad));
         check(Protocol.company("Farm 2026.db").equals("Farm 2026.db"));
         check(Protocol.company("").isEmpty());
         for(String bad:new String[]{"../farm.db","a/b.db","a\\b.db","a.txt","farm..db","a\nb.db","a.db\r\nX: test"})
