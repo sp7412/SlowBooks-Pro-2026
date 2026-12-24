@@ -1,0 +1,93 @@
+# QBW file format research and bidirectional export (revision 0.2)
+
+**Status: experimental, observed SQL Anywhere 11-era structures. Not a vendor specification.** This document describes the algorithms in the contributed research decoder and the qbsynth v1 writer. No private company file, records, credentials, or calibration material are included. Synthetic compatibility is not evidence of native QuickBooks Desktop compatibility. No production import or export should be enabled based solely on this document.
+
+## Evidence levels
+
+- **Implemented:** present in decoder/writer code; may still be incomplete or incorrect for another native version.
+- **Synthetic verified:** generated fixtures survive row/page decoding and accounting checks, including a 3,400-page fixture with 298,190 rows; baseline and optimized native decoder exports have identical SQLite dump hashes.
+- **Native hypothesis:** an interpretation of existing research, not a universal statement about QBW. Genuine source-file completeness and independently opened exports remain unverified.
+- **Unknown:** never fill in unknown bytes or silently infer a field. Preserve source and provenance and reject unsupported versions.
+
+### Layout and fingerprint
+
+All offsets here are zero-based. Integers are little-endian unless explicitly stated. Page size is 4,096 bytes (0x1000), page number is the physical zero-based page index, sectors are 512 bytes; page 0 is special. The identification string observed at offset 0x2C4 is `Sybase Inc., Copyright (c)20`. This is a heuristic, not evidence of product edition, credentials, encryption, or supported version. Native page 0 and version metadata are not fully understood. qbsynth v1 adds its own JSON at 0x400 (1024-byte NUL-padded area): format `qbsynth-qbw`, version 1, key_seed, pages, note, optionally body_sha256. The digest covers pages 1 onward, detects corruption, and is not an authentication mechanism. A synthetic file is deliberately recognizable as synthetic.
+
+| Physical region | Bytes | Meaning in research |
+|---|---:|---|
+| 0x000–0xDFF | 3584 | Sectors 0–6, fill transform and rotation |
+| 0xE00–0xFEF | 496 | Sector 7 transformed body |
+| 0xFF0–0xFFF | 16 | Stored trailer; byte at 0xFF2 masked with 0xBF gives observed type |
+| type 5, 7 | | Row candidates |
+| type 1 | | Index candidates; not all variants decoded |
+
+Different physical pages may represent other structures, free space, allocation, or historical/deleted data. A row scan is not a complete database-engine implementation.
+
+## Physical-to-logical decode
+
+Source: `decoder/fill11.py`, `rowpage11.py`, `sector7.py`, `page11.py`. For page p and sector s, stored body byte i is modeled as (plain[i] + K + p + s + i*T[(p+s+1)//2]) mod 256. The table T and base K are learned from fitting repeated zero/fill patterns and anchors. Odd index inverses help vote for steps; suspect anchors can be repaired using candidate row header geometry. Trailer bytes are not transformed. This is research into byte encoding, not a claim of encryption or authentication.
+
+For sectors 0–6, locate the little-endian page number in the circular sector 0; use a unique candidate or the expected logical header marker at +16 when ambiguous. With q=0 for odd p and q=1 for even p, predicted rotation = (r0 - 2*floor((s+q)/2)) mod 512. The learned boundary allows a +256 correction below cut (typically 41 or 42); boundary alternatives are tested. Left rotate the sector by its recovered rotation. Sector 7 rotation is derived from sector 6 (odd page: same; even: minus 2 mod 512, with boundary correction).
+
+Sector 7 has another model: for the 496-byte body, each correction is (residual[i] - d*C[r7][i]) mod 256, with d odd in 1..255 and learned C vector values 0..16. Append the unmodified physical trailer and left-rotate by r7. If t=(496-r7) mod 512 and t<=480, reorder as rotated[:t] + rotated[496:512] + rotated[t+16:496]. Learn C from pure sectors with a unique admissible d, then vote and refine vectors from candidates. The decoder scores structurally chained rows and plausible text/zero bytes, and can use sufficiently confident nearby d hints to disambiguate. This is heuristic: preserve counts and uncertainty. The performance change replaces per-byte Python arithmetic with exact independent integer lanes and byte admissibility tables; it preserves candidate scores and tie selection. Native C vectors are not bundled in the contributed archive; missing calibration must fail, not silently invent bytes.
+
+qbsynth has a known deterministic seed-derived synthetic C table and rotations, not a native calibration. Its writer validates the encoded page against the synthetic reader and retries ambiguous rotations. Do not conflate the synthetic key seed with a user's QuickBooks password, encryption key, or real authentication.
+
+## Logical row pages
+
+Source: `page11.py`, `schema11.py`, `qbsynth/qbw/container.py`.
+
+| Offset | Size | Meaning |
+|---|---:|---|
+| 0 | 4 | Page number |
+| 4 | 2 | Unknown |
+| 6–15 | 10 | Header bytes stashed at 4082–4091, reconstructed by parser |
+| 16 | 1 | Logical type: 0x04 row, 0x05 index |
+| 17 | 1 | Kind (not universally interpreted) |
+| 18–19 | 2 | Header bytes stashed at 4080–4081 |
+| 20 | 2 | Low slot field |
+| 22 | 2 | Slot count |
+| 24 | 4 | Owner/table ID |
+| 28 onward | 2 each | Slot offsets relative to 28; zero means absent |
+
+The row parser restores the stashed bytes, checks page type and bounds, and accepts a row only when its length ends at the next live slot or the expected row area boundary (4092; conservative limit 0xE00 if sector 7 not recovered). A normal row starts with u16 total length, u8 flags; flag 0x40 may introduce an additional header byte. Null bitmap uses high bit first and only nullable columns; a set bit means value present. Present values follow column ID order. The research walker may try dropping up to sixteen trailing columns for historic layouts; padding to nine bytes must be zero. That fallback is a decoding heuristic, not proof that a row is complete.
+
+A nine-byte row with flags&4 is a forwarding stub (target u32 page at +3, u16 slot at +7); it is not a business record. Long-value chunks are separately identified. qbsynth emits simple rows, all generated columns nullable, no forwarding records, no native allocation/tree structures.
+
+## Catalog
+
+Source: `catalog11.py`, `schema11.py`, `systable_tag.py`. Observed catalog owners 1 and 2 correspond to ISYSTAB and ISYSTABCOL. After stripping supported extra row header, table ID at +4, name length at +54, name at +55. Column row fields: +4 table ID (u32), +8 column ID (u32), +12 domain (u16), +14 marker 1, +15 Y/N nullable, +16 width (u32), +20 scale (u16), +22 object ID (u64), +30 max identity (u64), +38 name length, +39 name. Decoder resolves competing column definitions by frequency, then highest object ID. This resolution is not authoritative across versions.
+
+A separate SYSTABLE tag scan searches raw and logical data: tag prefix 05 00 00 00, +4 ID, +8 zeros, +12 timestamp, +16 zeros, +20 name length, +21 name; observed table ID/row count/page count at relative -30/-24/-12. Newest stamp per name, decoded logical evidence preferred to raw. Catalog counts can be stale or missing; report disagreement and investigate, never treat an estimated row count as a proof of completeness. qbsynth tables start at owner 100 and use generated catalog rows.
+
+## Value and row encoding
+
+| Domain | Native decoder interpretation | Synthetic writer v1 |
+|---|---|---|
+| 1,2,20 | Signed LE 16/32/64-bit | 2 only |
+| 22,19,21,23,24 | Unsigned LE 16/8/32/64/8-bit | 19 only |
+| 4,5 | IEEE float32/float64 | No |
+| 3,27 | Decimal base-100 variable length | 3, exact cents only |
+| 6 | u32 minutes since 1600-02-29 | Date only |
+| 13,14 | u32 minutes + u32 microseconds | 13, whole seconds only |
+| 7–12,28 | Variable-width character/binary domains, long refs | 7, inline CP1252 only |
+
+NUMERIC: byte k = digit count; control sign bit 0x80 and exponent (ctrl&0x7F)-64; k least-significant-first base-100 digits, each 0..99. Value = signed coefficient times 100 to exponent. Synthetic zero is 00 81. No float conversion, rounding, empty-string-to-zero, or sub-cent loss is allowed for verified export. Native decoder exports decimals as strings. Text uses Windows-1252, preserving the five undefined byte positions as Latin-1 code points. For width<=255 text uses one-byte length; width>255 can use short length or FF followed by big-endian u16 length. Out-of-row forms have bit 0x80, inline prefix length low seven bits, then a descriptor: flags, u32 total, u32 first page, u16 unknown, u16 slot. Flag 0x40 indicates compression with u32 uncompressed size; observed compressed payload has a 14-byte header then zlib data. Chunk row starts u16 len/u8 flags; flag 4 introduces a next-page u32 with continuation slot 0. Long chains are bounded, incomplete data marked. A compressed byte blob retained on decompression failure is not verified logical content. Synthetic writer does not create external chunks or arbitrary binary. Unknown fields, unsupported types, sub-cent or fractional-second values need explicit design rather than lossy export.
+
+## Indexes and native writer gaps
+
+Source: `writer/idx_pages.py`, `idx_keys.py`, `idx4_rebuild.py`. Observed type-1 page logical +16=5, +17 kind, +20 used bytes from 48, +22 count (internal; leaf interpretation unclear), +24 owner, +28 index number, +32..47 metadata. Entries use flags byte, prefix length, suffix length, suffix, and for internal entries a u32 LE child page. Keys are prefix compressed. Observed leaf row reference: 0x60 followed by u32 BE page and u16 BE slot*2 (low-bit meaning unresolved). Candidate value encoding: 0x40 null/0x60 present, signed BE with sign-bit flipped, unsigned BE, date BE minutes, text collation weights terminated by NUL. Numeric/float keys, timestamp, collation variants, duplicate runs, separator rules, flags including 0x20, sentinel E0, fence 0x80, and internal maxima require further evidence. Research index assembly is not a general-purpose native writer. Page allocation/free-space maps, roots, catalog links, history/deletion semantics, header/version requirements and engine-specific integrity fields remain unresolved.
+
+## End-to-end validation and export contract
+
+1. Decode a copy of the native source read-only; record version evidence, catalog, row counts, failed rows, incomplete chunks, skipped structures. No private file or its data goes into the repository.
+2. Use the decoded snapshot, not a statistical profile, as the generator's input. A profile can create a similar company but cannot reproduce exact transactions, IDs or values. Preserve all supported tables, column names/order, nulls, duplicates, full values and relationships. Unsupported types/precision and catalog mismatch must reject rather than silently drop or coerce. Recreated export report is separate from data; preserve original report as provenance locally.
+3. Write a clearly labeled qbsynth v1 container, never overwrite the source, decode it with the reader, and compare every supported row/column, count and exact normalized value. Only exact cents and midnight date representation can normalize; no silent rounding or null substitution. This gate is **decoded semantic equivalence**, not binary identity or completeness of native decoding.
+4. Independently reconcile original and rebuilt ledgers: chart of accounts, journals, transaction lines, AR/AP links and balances, customer/vendor histories, bank and inventory data where mapped. Compare missing tables, failed rows, orphan links, balance and totals. Use native QuickBooks reports as an independent oracle where available. Avoid exporting private identifiers and values in logs or PRs.
+5. For SlowBooks Pro, implement explicit accounting-domain mapping from a transactional export snapshot, with versioned target capabilities, provenance, preview and unsupported-data report, no destructive writes, isolated staging, output integrity and audit log. Expose separate export labels for the synthetic research container and true native QBW. Production export should require appropriate authorization and no silent drops. A complete native writer must generate compatible page 0, indexes, catalogs, allocation and integrity structures; then a supported QuickBooks Desktop version must open the file and run Verify Data and reconcile the same reports. Re-save and re-import independently. Until that test passes, native export remains research-only; do not present a synthetic .qbw as QuickBooks-ready.
+
+## Regression evidence and remaining blockers
+
+The contributed fixtures allow tests of generation, page transforms, rows, catalogs, accounting, malformed input, and data-preserving optimization. The 13.9 MB large fixture had identical baseline/optimized SQL dumps and no undecoded rows or incomplete long values. A separate synthetic calibration fixture tested the learning algorithm; it is not a genuine company file. A native read -> synthetic write -> reader equality test on the authorized real company file is still pending because the deleted source could not be restored by the available Library connector. Exact native compatibility and true native export are not established.
+
+All native validation should use temporary private copies, remove the copy and derived outputs after validation when requested, and retain only aggregate status; never commit real books or derived financial data.
