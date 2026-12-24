@@ -1,8 +1,9 @@
 """Observed SA11 sparse allocation/long-value bitmap codec.
 
 A little-endian u32 bit capacity precedes a sequence of u32 run controls.
-The high 25 bits give the number of zero words to skip; the low seven bits
-give the number of following literal little-endian u32 words. Bit 0 is
+The high 25 bits give the number of repeated words; bit 6 selects
+all-ones (set) instead of zero (clear); the low six bits give the number
+of following literal little-endian u32 words. Bit 0 is
 the least significant bit. A complete stream spans ceil(capacity/32)
 words. This is not a decoder for the database-wide free-page map.
 """
@@ -21,9 +22,10 @@ class Bitmap:
 
 
 MAX_BITS = 64 * 1024 * 1024
+MAX_SET_BITS = 1_000_000
 
 
-def decode_bitmap(raw, *, max_bits=MAX_BITS):
+def decode_bitmap(raw, *, max_bits=MAX_BITS, max_set_bits=MAX_SET_BITS):
     if len(raw) < 4 or len(raw) % 4:
         raise BitmapError("invalid byte length")
     capacity = int.from_bytes(raw[:4], "little")
@@ -37,15 +39,23 @@ def decode_bitmap(raw, *, max_bits=MAX_BITS):
             raise BitmapError("trailing run")
         control = int.from_bytes(raw[offset:offset+4], "little")
         offset += 4
-        skip, count = control >> 7, control & 127
+        skip, count = control >> 7, control & 63
+        fill = bool(control & 64)
         if not skip and not count:
             raise BitmapError("empty run")
-        pos += skip
-        if pos + count > words or offset + count * 4 > len(raw):
+        if pos + skip + count > words or offset + count * 4 > len(raw):
             raise BitmapError("run exceeds span or input")
+        if fill:
+            start, end = pos*32, (pos+skip)*32
+            if end > capacity or len(pages)+end-start > max_set_bits:
+                raise BitmapError("dense run exceeds capacity or set-bit limit")
+            pages.update(range(start,end))
+        pos += skip
         for _ in range(count):
             mask = int.from_bytes(raw[offset:offset+4], "little")
             offset += 4
+            if len(pages)+mask.bit_count()>max_set_bits:
+                raise BitmapError("set-bit limit")
             while mask:
                 bit = (mask & -mask).bit_length() - 1
                 pn = pos * 32 + bit
@@ -59,11 +69,13 @@ def decode_bitmap(raw, *, max_bits=MAX_BITS):
     return Bitmap(capacity, frozenset(pages))
 
 
-def encode_bitmap(bitmap, *, max_bits=MAX_BITS):
+def encode_bitmap(bitmap, *, max_bits=MAX_BITS, max_set_bits=MAX_SET_BITS):
     """Canonical sparse encoding, for research fixtures, not native file writing."""
     cap = bitmap.capacity
     if type(cap) is not int or not 0 <= cap <= max_bits:
         raise BitmapError("invalid capacity")
+    if len(bitmap.pages)>max_set_bits:
+        raise BitmapError("set-bit limit")
     masks = {}
     for pn in bitmap.pages:
         if type(pn) is not int or not 0 <= pn < cap:
@@ -76,7 +88,7 @@ def encode_bitmap(bitmap, *, max_bits=MAX_BITS):
     while i < len(keys):
         start = keys[i]
         j = i + 1
-        while j < len(keys) and j - i < 127 and keys[j] == keys[j-1] + 1:
+        while j < len(keys) and j - i < 63 and keys[j] == keys[j-1] + 1:
             j += 1
         out.extend(struct.pack("<I", ((start - pos) << 7) | (j-i)))
         for k in keys[i:j]:
