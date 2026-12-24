@@ -60,6 +60,20 @@ def discover_schemas(names,schemas):
             cols=schemas.get(owner)
             if not cols or not set(column_signature(cols))<=set(column_signature(source)):continue
             evidence="catalog columns corroborated by system view"
+            if owner==6:
+                # Actual ISYSTABCOL starts at column 2. The missing first
+                # field is corroborated by both foreign and primary index links.
+                if (tuple(c["name"] for c in source)[0]!="foreign_table_id"
+                        or [c.get("column_id") for c in cols]!=list(range(2,8))
+                        or column_signature(cols)!=column_signature(source[1:])):
+                    continue
+                cols=[dict(source[0])]+list(cols)
+                evidence="missing leading column supplied by corroborated view"
+            if owner==70:
+                # Vendor documents the internal lob_map; the appended
+                # descriptor decodes as a valid bitmap in the native sample.
+                cols=list(cols)+[dict(name="lob_map",domain=28,width=32767,nullable=True)]
+                evidence="catalog columns plus appended internal lob map"
         found[owner]=(view,cols,evidence)
     return found
 
@@ -90,7 +104,7 @@ def native_index_headers(data):
 def exact_walk(row,cols):
     import schema11 as s
     result=s._walk(row,cols,max_drop=0)
-    if result is None and any(c["domain"] in s.TEXT and c["width"]==255 for c in cols):
+    if result is None and any(c["domain"] in s.TEXT and 0<=c["width"]<=255 for c in cols):
         result=s._walk(row,cols,max_drop=0,extended_255=True)
     return result
 
@@ -165,7 +179,7 @@ def run_audit(data,pages,names,schemas):
         counts["typed_records"]=len(rows)
         # Only structural core records are retained for cross checks. No
         # credential/security catalog values are returned or serialized.
-        if owner in CORE:decoded[owner]=rows
+        if owner in CORE or owner in (6,70):decoded[owner]=rows
         catalog_counts[view]={"owner":owner,"evidence":evidence,**dict(counts)}
     headers=native_index_headers(data)
     expected=defaultdict(set)
@@ -182,6 +196,7 @@ def run_audit(data,pages,names,schemas):
        "physical_root_header_matches":sum(headers.get(root)==pair for pair,root in roots.items()),
        "logical_to_physical_catalog_matches":sum((r["table_id"],r["phys_index_id"]) in roots for r in logical if r["phys_index_id"] is not None),
        "index_column_to_logical_matches":sum((r["table_id"],r["index_id"]) in logical_ids for r in index_keys),
+       "foreign_keys_with_both_index_links":sum((r["foreign_table_id"],r["foreign_index_id"]) in logical_ids and (r["primary_table_id"],r["primary_index_id"]) in logical_ids for r in decoded.get(6,[])),
        "column_object_ids":len(column_object_ids),
        "column_object_ids_in_object_catalog":len(column_object_ids&object_ids)}
     table_maps={}
