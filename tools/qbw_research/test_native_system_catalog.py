@@ -21,6 +21,19 @@ class SystemCatalogTests(unittest.TestCase):
         self.assertIn(7,discover_schemas({507:"SYSDBSPACE"},schema))
         schema[7][0]["domain"]=8
         self.assertNotIn(7,discover_schemas({507:"SYSDBSPACE"},schema))
+    def test_missing_foreign_table_id_only_at_known_gap(self):
+        fields=("foreign_table_id","foreign_index_id","primary_table_id","primary_index_id","match_type","check_on_commit","nulls")
+        source=cols(fields)
+        actual=[dict(c,column_id=i) for i,c in enumerate(source[1:],2)]
+        schemas={6:actual,506:source}
+        result=discover_schemas({506:"SYSFKEY"},schemas)
+        self.assertEqual([c["name"] for c in result[6][1]],list(fields))
+        actual[0]["column_id"]=1
+        self.assertNotIn(6,discover_schemas({506:"SYSFKEY"},schemas))
+    def test_dbfile_appended_internal_lob_map(self):
+        source=cols(("dbfile_id","dbspace_id","dbfile_name","file_name"))
+        result=discover_schemas({570:"SYSDBFILE"},{70:source,570:source})
+        self.assertEqual(result[70][1][-1],dict(name="lob_map",domain=28,width=32767,nullable=True))
     def test_no_guess_on_duplicate_view(self):
         self.assertEqual(discover_schemas({1:"SYSIDX",2:"SYSIDX"},{1:cols(CORE[3]),2:cols(CORE[3])}),{})
     def test_index_type3_and_ambiguity(self):
