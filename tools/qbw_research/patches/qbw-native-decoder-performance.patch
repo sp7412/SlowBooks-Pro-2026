@@ -1,0 +1,783 @@
+--- /dev/null
++++ b/PERFORMANCE.md
+@@ -0,0 +1,78 @@
++# Native SA11 QBW decoder performance patch
++
++This is a performance/reliability patch for the separately supplied research
++decoder in `qbw_tools/decoder`. It is not a claim that native QuickBooks
++interoperability is complete. No genuine company file or learned company
++correction data is included. The original bundle has no
++`data/c7_sa11.json`; the native CLI still needs legitimate correction
++evidence from its input or a suitable separately available calibration table.
++
++## Changes
++
++- Recover all 128 odd multiplier candidates using exact modular arithmetic in
++  independent 16-bit integer lanes. This avoids repeated Python byte loops;
++  no NumPy, compiled extension, guessed multiplier, or score approximation.
++- Evaluate plausibility with an equivalent byte translation; preserve
++  row-chaining, tie ordering, and neighbor hint thresholds.
++- Learn exact calibration rows using byte admissibility checks, preserve
++  vote order and re-voting, and return no learned rows when the evidence is
++  ambiguous. The native CLI refuses empty calibration instead of guessing.
++- Decode each logical page once in the export; reuse it for names, schema,
++  table counts, data rows and long-value resolution.
++- Discover external chunk slots first for long-capable schemas, then stream
++  rows into SQLite by table. Do not retain a full file of typed row
++  dictionaries. Preserve failure and incomplete-long-value reporting.
++
++## Reproduce
++
++Apply `qbw-native-decoder-performance.patch` from the root of the original
++`qbw_tools` archive using `git apply --check /path/to/patch` followed by
++`git apply /path/to/patch`. The patch includes the tests and benchmark scripts.
++
++    python -m unittest discover -s tests -v
++
++Optional integration/benchmark: use the separately supplied qbsynth 1.1.0.
++From the patched qbw_tools root, for example on Linux:
++
++    export PYTHONPATH="$PWD/decoder:/path/to/qbw_synth"
++    mkdir -p /tmp/qbw-perf
++    python bench/generate.py /tmp/qbw-perf small
++    python bench/generate.py /tmp/qbw-perf large
++    python bench/benchmark.py /tmp/qbw-perf/small.qbw /tmp/qbw-perf/export-small.sqlite
++    python bench/benchmark.py /tmp/qbw-perf/large.qbw /tmp/qbw-perf/export-large.sqlite
++    python bench/compare.py /tmp/qbw-perf/large.sqlite /tmp/qbw-perf/export-large.sqlite
++    python bench/calibration.py 160
++
++For comparison set PYTHONPATH to the original decoder (and qbsynth) and run
++the same benchmark scripts with different output paths. Output destinations
++must not be actual QuickBooks files. Peak RSS reported by the benchmark is
++Linux ru_maxrss (KiB); wall times vary by CPU load. The benchmark explicitly
++provides the **synthetic fixture's** C7 table, not a real company table.
++The separate learning benchmark uses a generated, non-aliased calibration
++fixture; it compares exact learned/voted data and multiplier hints.
++
++## Verified local results (2026-12-24)
++
++| Workload | Original | Optimized |
++| --- | ---: | ---: |
++| 149 pages, 11,245 rows, fill + hints + export + checks | 8.542 s | 0.854 s |
++| 160-page calibration learning | 4.508 s | 0.282 s |
++| 160-page neighbor hint learning | 3.192 s | 0.352 s |
++| 3,400 pages, 298,190 rows, 13,926,400 bytes | 312.545 s | 68.757 s |
++
++Both small and large original/optimized SQLite dumps match exactly (SHA-256), and the
++calibration/hint output hashes match exactly. The large optimized decode
++matches all 298,190 normalized source rows across 30 tables (only
++midnight-date presentation and redundant decimal zeros normalized).
++Zero rows failed and zero long values were incomplete; accounting checks
++returned 0. Peak RSS was 195,412 KiB for the complete large benchmark.
++The initial large attempt retaining row dictionaries was killed; streaming
++export completed. Timings were observed under variable/shared CPU load.
++
++10 new native decoder tests passed; all 343 qbsynth regression tests passed
++with legacy decoder checks enabled. A run without usable C7 calibration
++refused export and returned status 1 without creating an output database.
++No genuine QBW file was accessed during this work; native-format coverage,
++genuine-file extraction, financial reconciliation and actual QuickBooks
++write/open interoperability still require verification. These are
++trusted-fixture research tools, not a hardened untrusted-file parser.
+--- /dev/null
++++ b/bench/benchmark.py
+@@ -0,0 +1,42 @@
++"""Timed synthetic native-decoder stages. Synthetic C7 table supplied explicitly."""
++import argparse, hashlib, json, sqlite3, time, cProfile, pstats, resource
++from pathlib import Path
++import fill11, rowpage11, export11, check11, sector7
++from qbsynth.qbw.layers import Params
++from qbsynth.qbw.container import read_page0
++
++ap=argparse.ArgumentParser()
++ap.add_argument('source',type=Path)
++ap.add_argument('out',type=Path)
++ap.add_argument('--profile',action='store_true')
++args=ap.parse_args()
++raw=args.source.read_bytes()
++params=Params(read_page0(raw[:4096])['key_seed'])
++times={}
++def stage(name, fn):
++    t=time.perf_counter()
++    value=fn()
++    times[name]=round(time.perf_counter()-t,3)
++    print(name,times[name],flush=True)
++    return value
++pr=cProfile.Profile()
++if args.profile: pr.enable()
++k=stage('find_k',lambda:fill11.find_k(raw))
++steps=stage('find_steps',lambda:fill11.find_steps(raw,k))
++stage('repair_steps',lambda:fill11.repair_steps(raw,k,steps))
++assert k==params.K and all(params.step(n)==v for n,v in steps.items())
++data=stage('decode_fill',lambda:fill11.decode(raw,k,steps))
++stage('learn_flip',lambda:rowpage11.learn_flip(data))
++c7=params.c7_table()
++stage('learn_d_hints',lambda:rowpage11.learn_d_hints(data,c7))
++stage('export',lambda:export11.export(data,c7,str(args.out)))
++result=stage('checks',lambda:check11.main(str(args.out)))
++if args.profile:
++    pr.disable()
++    pstats.Stats(pr).sort_stats('cumulative').print_stats(20)
++with sqlite3.connect(args.out) as db:
++    h=hashlib.sha256()
++    for line in db.iterdump():
++        h.update(line.encode()); h.update(b'\n')
++    rows=db.execute('select sum(exported),sum(failed),sum(long_incomplete) from _export_report').fetchone()
++print(json.dumps({'bytes':len(raw),'pages':len(raw)//4096,'times':times,'total':round(sum(times.values()),3),'sha256_dump':h.hexdigest(),'row_counts':rows,'check_result':result,'peak_rss_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}),flush=True)
+--- /dev/null
++++ b/bench/calibration.py
+@@ -0,0 +1,51 @@
++"""Synthetic, native-like correction-row learning benchmark (no real file)."""
++import collections
++import hashlib
++import json
++import random
++import time
++import sys
++from qbsynth.qbw.layers import Params, encode_page, _fill
++from qbsynth.qbw.container import build_logical
++import rowpage11
++import sector7
++
++class CalibrationParams(Params):
++    def c7(self,r7):
++        # The generator's normal C7 rows have four-fold aliases. This separate
++        # synthetic calibration fixture uses all values 0..16 and known,
++        # repeated multipliers to exercise exact learning and partial revoting.
++        rng = random.Random(7412+r7)
++        return bytes(rng.randrange(17) for _ in range(496))
++    def d(self,pn):
++        return 3
++
++def generate(n):
++    params=CalibrationParams(7412)
++    decoded=[bytes(4096)]
++    for pn in range(1,n+1):
++        r7=160+((pn-1)%16)
++        q=0 if pn&1 else 1
++        r0=r7+6+2*q
++        rows=[] if r7<168 else [b"\x64\x00"+bytes(98), b"\x64\x00"+bytes(98)]
++        logical=build_logical(pn,100,rows)
++        encoded=encode_page(logical,pn,params,r0)
++        decoded.append(_fill(encoded,pn,params,-1))
++    return b"".join(decoded),params
++
++data,params=generate(int(sys.argv[1]) if len(sys.argv)>1 else 400)
++rowpage11.learn_flip(data)
++t=time.perf_counter()
++exact,voted,ds=sector7.learn([data])
++elapsed=time.perf_counter()-t
++assert exact and voted, (len(exact),len(voted))
++assert all(v==params.c7(r) for r,v in exact.items())
++payload=json.dumps({'exact':{r:list(v) for r,v in exact.items()},'voted':voted,'d':dict(ds)},sort_keys=True)
++print(json.dumps({'pages':len(data)//4096-1,'exact':len(exact),'voted':len(voted),'seconds':round(elapsed,3),'sha256':hashlib.sha256(payload.encode()).hexdigest()}))
++
++c7={r:params.c7(r) for r in range(160,176)}
++t=time.perf_counter()
++conf,hints=rowpage11.learn_d_hints(data,c7)
++elapsed=time.perf_counter()-t
++payload=json.dumps(rowpage11.D_HINT,sort_keys=True)
++print(json.dumps({"hint_seconds":round(elapsed,3),"confident":conf,"hinted":hints,"sha256":hashlib.sha256(payload.encode()).hexdigest()}))
+--- /dev/null
++++ b/bench/compare.py
+@@ -0,0 +1,23 @@
++"""Compare every decoded value with the generated SQLite source, streaming."""
++import itertools, sqlite3, sys
++from qbsynth.qbw.schema import classify, DOM_DATE, DOM_NUMERIC
++from qbsynth.model import parse_cents
++
++def compare(source, exported):
++    with sqlite3.connect(source) as a, sqlite3.connect(exported) as b:
++        at = {n for (n,) in a.execute("SELECT name FROM sqlite_master WHERE type='table' AND name <> '_export_report'")}
++        bt = {n for (n,) in b.execute("SELECT name FROM sqlite_master WHERE type='table' AND name <> '_export_report'")}
++        assert at == bt,(sorted(at-bt),sorted(bt-at))
++        total=0
++        for t in sorted(at):
++            columns=[classify(c[1]) for c in a.execute(f'PRAGMA table_info("{t}")')]
++            def canonical(row):
++                return tuple(None if v is None else
++                             parse_cents(v) if c.domain==DOM_NUMERIC else
++                             v[:10] if c.domain==DOM_DATE and (len(v)==10 or (len(v)==19 and v[10:]==" 00:00:00")) else v
++                             for c,v in zip(columns,row))
++            for i,(x,y) in enumerate(itertools.zip_longest(a.execute(f'SELECT * FROM "{t}" ORDER BY rowid'),b.execute(f'SELECT * FROM "{t}" ORDER BY rowid')),1):
++                assert x is not None and y is not None and len(x)==len(y) and canonical(x)==canonical(y),(t,i)
++                total+=1
++        print(f"Exact normalized comparison: {len(at)} tables, {total} rows",flush=True)
++if __name__=='__main__': compare(*sys.argv[1:])
+--- /dev/null
++++ b/bench/generate.py
+@@ -0,0 +1,16 @@
++from pathlib import Path
++from qbsynth import generate_company, Profile, write_sqlite
++from qbsynth.qbw import write_qbw
++import sys
++root=Path(sys.argv[1])
++size=sys.argv[2]
++if size == 'small':
++    profile=Profile(n_customers=40,n_vendors=20,n_employees=4,invoices_per_month=55,bills_per_month=20,checks_per_month=10)
++    start,created='2024-01-01','2025-01-31'
++else:
++    profile=Profile(n_customers=240,n_vendors=120,n_employees=12,invoices_per_month=200,bills_per_month=70,checks_per_month=40)
++    start,created='2020-01-01','2026-12-24'
++db=root/(size+'.sqlite')
++q=root/(size+'.qbw')
++write_sqlite(generate_company(start,created,profile,seed=7412),str(db))
++print(write_qbw(str(db),str(q)),flush=True)
+--- a/decoder/export11.py
++++ b/decoder/export11.py
+@@ -11,6 +11,7 @@
+ (catalog11.py) and counts incomplete long values.
+ """
+ import datetime
++import itertools
+ import decimal
+ import os
+ import sqlite3
+@@ -20,7 +21,7 @@
+ from catalog11 import catalog  # noqa: E402
+ from page11 import iter_pages  # noqa: E402
+ from rowpage11 import load_c7  # noqa: E402
+-from schema11 import LongRef, chunk_slots, load_names, load_schema, resolve_long, walk  # noqa: E402
++from schema11 import LongRef, TEXT, chunk_slots, load_names, load_schema, resolve_long, walk  # noqa: E402
+ import catalog11  # noqa: E402
+ 
+ 
+@@ -58,43 +59,67 @@
+ 
+ 
+ def export(data, c7, out):
+-    names = load_names(data, c7)
+-    schema = load_schema(data, c7)
++    # Sector-7 recovery is expensive. The export already needs every
++    # logical page for long-value resolution, so reuse those same pages
++    # for both catalog walks rather than decoding the file three times.
+     pages = {p.pn: p for p in iter_pages(data, c7=c7)}
++    names = load_names(data, c7, pages=pages.values())
++    schema = load_schema(data, c7, pages=pages.values())
+     # decoder-fix: read the SYSTABLE rows from the un-rotated pages (with
+     # sector 7) instead of the raw fill-decoded bytes, which miss rows that
+     # straddle a rotation boundary; fall back to the raw scan per table.
+     counts = {r["table_id"]: r["rows"] for r in catalog(data)}
+     counts.update({r["table_id"]: r["rows"] for r in catalog11.catalog_pages(pages.values())})
+-    walked, failed = [], {}
++    # Group page references (not row dictionaries) in their original order.
++    # This bounds export memory to logical pages, schema, chunk identifiers
++    # and the current row, rather than hundreds of thousands of Python dicts.
++    by_table = {}
+     for p in pages.values():
+-        cols = schema.get(p.owner)
+-        if p.owner < 3 or not cols or p.owner not in names:
+-            continue
++        if p.owner >= 3 and schema.get(p.owner) and p.owner in names:
++            by_table.setdefault(p.owner, []).append(p)
++
++    def records(p, cols):
+         for i, row, trusted in p.rows():
+             if trusted and len(row) == 9 and row[2] & 4:
+-                continue  # forwarding stub: u16 len, flags, u32 page, u16 slot (NOTES F17)
+-            rec = walk(row, cols) if trusted else None
+-            if rec is not None:
+-                walked.append((p, i, rec))
+-            elif p.kind < 0x11:
+-                failed[p.owner] = failed.get(p.owner, 0) + 1
++                continue  # forwarding stub, not a live data row
++            yield i, walk(row, cols) if trusted else None
+ 
+-    # Pages of kind 0x11..0x14 mix chunk rows of long values with ordinary
+-    # rows; a row is a chunk exactly when a long-value descriptor points at it.
+-    chunks = {cs for _, _, rec in walked for v in rec.values() if isinstance(v, LongRef)
+-              for cs in chunk_slots(pages, v)}
+-    rows, partial = {}, {}
+-    for p, i, rec in walked:
+-        if (p.pn, i) in chunks:
++    # Long-value descriptors can reference rows anywhere in this file.
++    # Discover all chunk slots before publishing records. Only schemas
++    # with long-capable text/binary columns can produce a LongRef; others
++    # need no extra typed walk.
++    chunks = set()
++    for tid, table_pages in by_table.items():
++        cols = schema[tid]
++        if not any(c["domain"] in TEXT and c["width"] > 255 for c in cols):
+             continue
+-        domains = {c["name"]: c["domain"] for c in schema[p.owner]}
+-        for name, v in rec.items():
+-            if isinstance(v, LongRef):
+-                rec[name], complete = resolve_long(pages, v, domains[name])
+-                if not complete:
+-                    partial[p.owner] = partial.get(p.owner, 0) + 1
+-        rows.setdefault(p.owner, []).append(rec)
++        for p in table_pages:
++            for _, rec in records(p, cols):
++                if rec is not None:
++                    for v in rec.values():
++                        if isinstance(v, LongRef):
++                            chunks.update(chunk_slots(pages, v))
++
++    failed, partial, row_counts = {}, {}, {}
++
++    def values(tid):
++        cols = schema[tid]
++        domains = {c["name"]: c["domain"] for c in cols}
++        for p in by_table[tid]:
++            for i, rec in records(p, cols):
++                if rec is None:
++                    if p.kind < 0x11:
++                        failed[tid] = failed.get(tid, 0) + 1
++                    continue
++                if (p.pn, i) in chunks:
++                    continue
++                for name, v in rec.items():
++                    if isinstance(v, LongRef):
++                        rec[name], complete = resolve_long(pages, v, domains[name])
++                        if not complete:
++                            partial[tid] = partial.get(tid, 0) + 1
++                row_counts[tid] = row_counts.get(tid, 0) + 1
++                yield [sql_value(rec.get(c["name"])) for c in cols]
+ 
+     problem = check_output(out)
+     if problem:
+@@ -104,24 +129,29 @@
+     db = sqlite3.connect(out)
+     db.execute("CREATE TABLE _export_report (table_name TEXT, table_id INTEGER, "
+                "exported INTEGER, failed INTEGER, catalog_rows INTEGER, long_incomplete INTEGER)")
+-    for tid in sorted(rows):
++    for tid in sorted(by_table):
++        items = iter(values(tid))
++        first = next(items, None)
++        if first is None:
++            continue
+         name, cols = names[tid], schema[tid]
+         decl = ", ".join(f'"{c["name"]}"' for c in cols)
+         db.execute(f'CREATE TABLE "{name}" ({decl})')
+         marks = ", ".join("?" for _ in cols)
+         db.executemany(f'INSERT INTO "{name}" VALUES ({marks})',
+-                       [[sql_value(r.get(c["name"])) for c in cols] for r in rows[tid]])
++                       itertools.chain((first,), items))
+     # One report row per table that exported rows, failed rows, or has a
+     # catalog row count, so a table whose rows all fail still shows up.
+     # Catalog-only ids must be named in ISYSTAB (the tag scan can misread ids).
+-    report = set(rows) | set(failed) | (set(counts) & set(names))
++    report = set(row_counts) | set(failed) | (set(counts) & set(names))
+     for tid in sorted(report):
+         db.execute("INSERT INTO _export_report VALUES (?, ?, ?, ?, ?, ?)",
+-                   (names.get(tid), tid, len(rows.get(tid, ())), failed.get(tid, 0),
++                   (names.get(tid), tid, row_counts.get(tid, 0), failed.get(tid, 0),
+                     counts.get(tid), partial.get(tid, 0)))
+     db.commit()
+-    exported = sum(len(v) for v in rows.values())
+-    print(f"{len(rows)} tables, {exported} rows, {sum(failed.values())} rows not decoded, "
++    db.close()
++    exported = sum(row_counts.values())
++    print(f"{len(row_counts)} tables, {exported} rows, {sum(failed.values())} rows not decoded, "
+           f"{sum(partial.values())} long values incomplete -> {out}")
+ 
+ 
+--- a/decoder/qbw2012.py
++++ b/decoder/qbw2012.py
+@@ -53,6 +53,8 @@
+     c7 = {r7: row for r7, row in voted.items() if None not in row}
+     c7.update(load_bundled())
+     c7.update(exact)
++    if not c7:
++        sys.exit("no sector-7 calibration rows available; refusing to export without correction data")
+     print(f"sector 7: {len(exact)} exact and {len(voted)} voted rows from this file, "
+           f"{len(c7)} in use ({time.time() - t0:.0f}s)")
+     nconf, nhint = rowpage11.learn_d_hints(data, c7)
+--- a/decoder/rowpage11.py
++++ b/decoder/rowpage11.py
+@@ -26,7 +26,11 @@
+     the one whose header has byte 16 == 0x04 wins, if it is unique."""
+     key = pn.to_bytes(4, "little")
+     ring = sec0 + sec0[:3]
+-    hits = [i for i in range(SECTOR) if ring[i:i + 4] == key]
++    hits = []
++    hit = ring.find(key)
++    while 0 <= hit < SECTOR:
++        hits.append(hit)
++        hit = ring.find(key, hit + 1)
+     if len(hits) > 1:
+         hits = [h for h in hits if sec0[(h + 16) % SECTOR] == 4]
+     return hits[0] if len(hits) == 1 else None
+@@ -39,9 +43,50 @@
+                    for x in range(128)) + bytes(128)
+ 
+ 
++# Shift the signed score by one (so it fits in a byte); bytes.translate
++# and sum then replace two Python generator loops with a native table lookup.
++_PLAUSIBILITY_TABLE = bytes(1 + _PLAUSIBLE[x] - (x >= 0x80) for x in range(256))
++
++
+ def _plausibility(b):
+     """Score text and zero bytes up, high bytes down (#16 follow-up 1)."""
+-    return sum(_PLAUSIBLE[x] for x in b) - sum(x >= 0x80 for x in b)
++    return sum(b.translate(_PLAUSIBILITY_TABLE)) - len(b)
++
++
++def _sector7_plain_candidates(res, crow):
++    """Yield all odd d candidates, in original order, with exact byte math.
++
++    Pack each byte in an independent 16-bit lane. Adding 0xff00 gives
++    each lane sufficient headroom to subtract d*c (at most 255*255)
++    without borrowing across lanes. Mask off the high lane bytes to
++    implement mod 256. Python's big-integer arithmetic and byte slicing
++    do the work in native code, without an optional numerical package.
++    """
++    n = min(len(res), len(crow))
++    # The learned table normally contains values 0..16; preserve the
++    # scalar behavior for unusual integer entries outside byte range.
++    try:
++        c = bytes(crow[:n])
++    except (ValueError, TypeError):
++        for d in range(1, 256, 2):
++            yield d, bytes((x - d * cc) & 255 for x, cc in zip(res, crow))
++        return
++    raw_lanes = bytearray(b"\x00\xff" * n)
++    raw_lanes[::2] = res[:n]
++    correction_lanes = bytearray(2 * n)
++    correction_lanes[::2] = c
++    raw_int = int.from_bytes(raw_lanes, "little")
++    correction_int = int.from_bytes(correction_lanes, "little")
++    mask = int.from_bytes(b"\xff\x00" * n, "little")
++    for d in range(1, 256, 2):
++        plain = ((raw_int - d * correction_int) & mask).to_bytes(2 * n, "little")[::2]
++        yield d, plain
++
++
++def _sector7_candidates(page, r7, crow):
++    """Yield logical sector-7 bytes for every odd multiplier."""
++    for d, plain in _sector7_plain_candidates(page[0xE00:0xFF0], crow):
++        yield d, _place7(plain, page, r7)
+ 
+ 
+ def _place7(plain, page, r7):
+@@ -69,12 +114,9 @@
+     starts = sorted(28 + int.from_bytes(head[28 + 2 * i:30 + 2 * i], "little") for i in range(count))
+     starts = [a for a in starts if a > 28]
+     pairs = [(a - 0xE00, b) for a, b in zip(starts, starts[1:] + [4092]) if 0xE00 <= a < 0xFF0 - 1]
+-    res = page[0xE00:0xFF0]
+     best = None
+     scored = []
+-    for d in range(1, 256, 2):
+-        plain = bytes((x - d * c) & 255 for x, c in zip(res, crow))
+-        s7 = _place7(plain, page, r7)
++    for d, s7 in _sector7_candidates(page, r7, crow):
+         chained = sum(int.from_bytes(s7[a:a + 2], "little") == b - a - 0xE00 for a, b in pairs)
+         score = (chained, _plausibility(s7))
+         scored.append((score, d, s7))
+@@ -134,10 +176,8 @@
+         starts = sorted(28 + int.from_bytes(head[28 + 2 * i:30 + 2 * i], "little") for i in range(count))
+         starts = [a for a in starts if a > 28]
+         pairs = [(a - 0xE00, b) for a, b in zip(starts, starts[1:] + [4092]) if 0xE00 <= a < 0xFF0 - 1]
+-        res = pg[0xE00:0xFF0]
+         sc = []
+-        for d in range(1, 256, 2):
+-            s7 = _place7(bytes((x - d * c) & 255 for x, c in zip(res, c7[r7])), pg, r7)
++        for d, s7 in _sector7_candidates(pg, r7, c7[r7]):
+             ch = sum(int.from_bytes(s7[a:a + 2], "little") == b - a - 0xE00 for a, b in pairs)
+             sc.append(((ch, _plausibility(s7)), d))
+         sc.sort(reverse=True)
+--- a/decoder/schema11.py
++++ b/decoder/schema11.py
+@@ -78,11 +78,11 @@
+     )
+ 
+ 
+-def load_names(data, c7=None):
++def load_names(data, c7=None, *, pages=None):
+     """table_id -> name from ISYSTAB rows (owner id 1): +4 u32 table_id,
+     +54 u8 name length, +55 name (OpenQBW#22 section 5.3)."""
+     names = {}
+-    for p in iter_pages(data, c7=c7):
++    for p in (iter_pages(data, c7=c7) if pages is None else pages):
+         if p.owner != 1:
+             continue
+         for _, row, trusted in p.rows():
+@@ -95,7 +95,7 @@
+     return names
+ 
+ 
+-def load_schema(data, c7=None):
++def load_schema(data, c7=None, *, pages=None):
+     """table_id -> list of column dicts sorted by column_id.
+ 
+     One definition per (table_id, column_id): most frequent, ties to the
+@@ -103,7 +103,7 @@
+     """
+     seen = collections.defaultdict(collections.Counter)
+     defs = {}
+-    for p in iter_pages(data, c7=c7):
++    for p in (iter_pages(data, c7=c7) if pages is None else pages):
+         if p.owner != 2:
+             continue
+         for _, row, trusted in p.rows():
+--- a/decoder/sector7.py
++++ b/decoder/sector7.py
+@@ -20,10 +20,15 @@
+ import sys
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from rowpage11 import _plausibility, find_r0, logical_page, sector7_rotation  # noqa: E402
++from rowpage11 import _plausibility, _sector7_candidates, find_r0, logical_page, sector7_rotation  # noqa: E402
+ 
+ INV = {x: pow(x, -1, 256) for x in range(1, 256, 2)}
+ N7 = 496
++# Native byte lookup tables for multiplying by each odd inverse; allowed[d]
++# contains exactly the encoded values that decode into the range 0..16.
++INV_TABLE = {d: bytes((x * inv) & 255 for x in range(256)) for d, inv in INV.items()}
++ALLOWED = {d: bytes((d * x) & 255 for x in range(17)) for d in INV}
++FIT_TABLE = bytes(x <= 16 for x in range(256))
+ 
+ 
+ def r7_for(pn, r0):
+@@ -46,14 +51,12 @@
+     starts = sorted(28 + int.from_bytes(head[28 + 2 * i:30 + 2 * i], "little") for i in range(count))
+     starts = [a for a in starts if a > 28]
+     pairs = [(a, b) for a, b in zip(starts, starts[1:] + [4092]) if 0xE00 <= a < 0xFEF]
+-    res = pg[0xE00:0xFF0]
++    # No starts in this sector means the original routine always returns
++    # None, regardless of which of the 128 candidates scores highest.
++    if not pairs:
++        return None
+     best = None
+-    for d in range(1, 256, 2):
+-        plain = bytes((x - d * c) & 255 for x, c in zip(res, crow))
+-        unit = plain + pg[0xFF0:0x1000]
+-        lrot = unit[r7:] + unit[:r7]
+-        t = (N7 - r7) % 512
+-        s7 = lrot[:t] + lrot[N7:512] + lrot[t + 16:N7]
++    for d, s7 in _sector7_candidates(pg, r7, crow):
+         chained = sum(int.from_bytes(s7[a - 0xE00:a - 0xE00 + 2], "little") == b - a for a, b in pairs)
+         score = (chained, len(pairs) > 0, _plausibility(s7))
+         if best is None or score > best[0]:
+@@ -69,12 +72,23 @@
+         res = pg[0xE00:0xFF0]
+         if res.count(0) > 480:
+             continue
+-        cands = [(d, bytes((x * INV[d]) & 255 for x in res)) for d in range(1, 256, 2)]
+-        cands = [(d, c) for d, c in cands if max(c) <= 16]
+-        if len(cands) == 1:
+-            rows[r7] = cands[0][1]
+-            ds[cands[0][0]] += 1
++        # Deleting the admissible encoded bytes is equivalent to checking
++        # every decoded value <= 16. Stop when uniqueness is ruled out.
++        candidate = None
++        for d in INV:
++            if not res.translate(None, ALLOWED[d]):
++                if candidate is not None:
++                    candidate = None
++                    break
++                candidate = d
++        if candidate is not None:
++            rows[r7] = res.translate(INV_TABLE[candidate])
++            ds[candidate] += 1
+     common_d = [d for d, _ in ds.most_common(6)]
++    if not common_d:
++        # No calibration evidence. Do not guess an arbitrary multiplier
++        # or dereference the absent best candidate in the voting pass.
++        return rows, {}, ds
+     votes = collections.defaultdict(lambda: [collections.Counter() for _ in range(N7)])
+     for _, r7, pg in pages:
+         if r7 in rows:
+@@ -82,8 +96,8 @@
+         res = pg[0xE00:0xFF0]
+         best = None
+         for d in common_d:
+-            c = [(x * INV[d]) & 255 for x in res]
+-            fit = sum(v <= 16 for v in c)
++            c = res.translate(INV_TABLE[d])
++            fit = sum(c.translate(FIT_TABLE))
+             if best is None or fit > best[0]:
+                 best = (fit, c)
+         for i, v in enumerate(best[1]):
+--- /dev/null
++++ b/tests/test_decoder_performance.py
+@@ -0,0 +1,189 @@
++"""Exact scalar-oracle checks for the optimized native decoder.
++
++Run from qbw_tools: python -m unittest discover -s tests -v
++No genuine company data, numerical dependencies, or qbsynth required.
++"""
++import collections
++import random
++import sqlite3
++import struct
++import sys
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "decoder"))
++import rowpage11 as rp
++import sector7
++import schema11
++import export11
++
++
++def scalar_plausibility(data):
++    return sum(2 if x in (0, 0x30) else 1 if 32 <= x < 127 or x in (9, 10, 13)
++               else -1 if x >= 128 else 0 for x in data)
++
++
++def scalar_score(page, rotation, row, head):
++    starts = sorted(28 + int.from_bytes(head[28+2*i:30+2*i], "little")
++                    for i in range(int.from_bytes(head[22:24], "little")))
++    starts = [a for a in starts if a > 28]
++    pairs = [(a - 0xE00, b) for a,b in zip(starts, starts[1:] + [4092])
++             if 0xE00 <= a < 0xFEF]
++    values = []
++    for d in range(1, 256, 2):
++        plain = bytes((a-d*c)&255 for a,c in zip(page[0xE00:0xFF0],row))
++        unit = plain + page[0xFF0:]
++        rotated = unit[rotation:] + unit[:rotation]
++        t = (496 - rotation) % 512
++        s7 = rotated[:t] + rotated[496:] + rotated[t+16:496]
++        chained = sum(int.from_bytes(s7[a:a+2], "little") == b-a-0xE00 for a,b in pairs)
++        values.append(((chained,scalar_plausibility(s7)),d,s7))
++    return values
++
++
++class DecoderPerformanceTests(unittest.TestCase):
++    def tearDown(self):
++        rp.D_HINT.clear()
++        rp.CUR_PN[0] = None
++
++    def test_packed_lanes_match_every_scalar_multiplier(self):
++        rng = random.Random(7412)
++        for n in (0, 1, 17, 495, 496):
++            for maxvalue in (16, 255):
++                res = rng.randbytes(n)
++                c = [rng.randint(0,maxvalue) for _ in range(n)]
++                for correction in (c,bytes(c)):
++                    got = list(rp._sector7_plain_candidates(res,correction))
++                    want = [(d,bytes((x-d*v)&255 for x,v in zip(res,c))) for d in range(1,256,2)]
++                    self.assertEqual(got,want)
++
++    def test_lane_edge_cases_and_nonbyte_fallback(self):
++        for res,c in [(b"\xff"*496,[255]*496),(b"\0"*496,[255]*496),
++                      (b"\x01\x02\x03",[-1,256]),(b"\x03",[4,5])]:
++            self.assertEqual(list(rp._sector7_plain_candidates(res,c)),
++                    [(d,bytes((x-d*v)&255 for x,v in zip(res,c))) for d in range(1,256,2)])
++
++    def test_plausibility_matches_all_byte_values(self):
++        rng = random.Random(7)
++        for data in (bytes(range(256)), bytes(496), rng.randbytes(496), b""):
++            self.assertEqual(rp._plausibility(data),scalar_plausibility(data))
++
++    def test_page_number_search_wraparound_and_ambiguity(self):
++        key = (0x12345678).to_bytes(4,"little")
++        for i in (0, 100, 509, 510, 511):
++            sec = bytearray(512)
++            for j,b in enumerate(key):
++                sec[(i+j)%512] = b
++            self.assertEqual(rp.find_r0(bytes(sec),0x12345678),i)
++        sec = bytearray(512)
++        sec[8:12] = sec[30:34] = key
++        self.assertIsNone(rp.find_r0(sec,0x12345678))
++        sec[46] = 4
++        self.assertEqual(rp.find_r0(sec,0x12345678),30)
++
++    def test_candidate_selection_preserves_score_and_hint_ties(self):
++        rng = random.Random(15)
++        for rotation in (41, 297, 100, 480):
++            for row in ([rng.randrange(17) for _ in range(496)], [0]*496):
++                page = rng.randbytes(4096)
++                head = bytearray(3584)
++                positions = (0xE00+2, 0xE00+31, 0xE00+420)
++                head[22:24] = len(positions).to_bytes(2,"little")
++                for i,a in enumerate(positions):
++                    head[28+2*i:30+2*i] = (a-28).to_bytes(2,"little")
++                scores = scalar_score(page,rotation,row,head)
++                winner = max(scores,key=lambda v:v[0])
++                rp.CUR_PN[0]=123
++                rp.D_HINT.clear()
++                self.assertEqual(rp.sector7(page,rotation,row,head,True),(winner[0],winner[2]))
++                self.assertEqual(rp.LAST_D[0],winner[1])
++                self.assertEqual(sector7.page_multiplier(page,rotation,row,head),winner[1])
++                # Compare neighboring hints in the exact order/threshold.
++                for hint in (1,127,255):
++                    rp.D_HINT[123]=hint
++                    cand = scores[(hint-1)//2]
++                    expected = cand if cand[0][0]==winner[0][0] and cand[0][1]>=winner[0][1]-rp.D_TIE else winner
++                    self.assertEqual(rp.sector7(page,rotation,row,head,True),(expected[0],expected[2]))
++                    self.assertEqual(rp.LAST_D[0],expected[1])
++
++    def test_no_chain_start_skips_learning_candidate_search(self):
++        with patch.object(sector7,"_sector7_candidates",side_effect=AssertionError("unnecessary search")):
++            self.assertIsNone(sector7.page_multiplier(bytes(4096),100,bytes(496),bytes(3584)))
++        self.assertIsNone(rp.sector7(bytes(4096),0,bytes(496),bytes(3584)))
++
++    def test_exact_learning_matches_scalar_uniqueness(self):
++        rng=random.Random(21)
++        row=bytes(list(range(17))*29+[0,1,2])
++        self.assertEqual(len(row),496)
++        pages=[]
++        for pn,d in enumerate((1,3,17,101,255),1):
++            pg=bytearray(4096)
++            pg[0xE00:0xFF0]=bytes((d*c)&255 for c in row)
++            res=pg[0xE00:0xFF0]
++            candidates=[n for n in range(1,256,2) if all((v*pow(n,-1,256))&255<=16 for v in res)]
++            self.assertEqual(candidates,[d])
++            pages.append((pn,100+pn,bytes(pg)))
++        with patch.object(sector7,"sector7_pages",return_value=pages):
++            exact,voted,ds=sector7.learn([b""])
++        self.assertEqual(exact,{100+pn:row for pn in range(1,6)})
++        self.assertEqual(voted,{})
++        self.assertEqual(ds,collections.Counter((1,3,17,101,255)))
++
++    def test_no_unique_calibration_is_not_a_guess(self):
++        # Multiples of 4 produce four indistinguishable multipliers.
++        pg=bytearray(4096)
++        pg[0xE00:0xFF0]=bytes((i%5)*4 for i in range(496))
++        with patch.object(sector7,"sector7_pages",return_value=[(1,100,bytes(pg))]):
++            self.assertEqual(sector7.learn([b""]),({},{},collections.Counter()))
++
++    def test_catalog_walks_reuse_the_same_pages(self):
++        from tempfile import TemporaryDirectory
++        with TemporaryDirectory() as tmp:
++            out=str(Path(tmp)/"export.sqlite")
++            with patch.object(export11,"iter_pages",return_value=iter(())) as pages, \
++                 patch.object(schema11,"iter_pages",side_effect=AssertionError("catalog re-decoded pages")):
++                export11.export(b"",{},out)
++                self.assertEqual(pages.call_count,1)
++
++
++    def test_streamed_export_keeps_long_value_and_excludes_its_chunk(self):
++        from tempfile import TemporaryDirectory
++        from types import SimpleNamespace
++
++        def make_row(body, flags=0):
++            return (3+len(body)).to_bytes(2,"little")+bytes([flags])+body
++
++        def page(pn, owner, kind, row, trusted=True):
++            # A minimal page object with a trusted physical row and slot.
++            offset=128
++            buf=bytearray(4096)
++            buf[offset:offset+len(row)]=row
++            return SimpleNamespace(pn=pn, owner=owner, kind=kind, slots=[offset-28],
++                                   buf=bytes(buf), rows=lambda:iter([(0,row,trusted)]))
++
++        ref=make_row(b"\x80"+struct.pack("<BIIHH",0,5,2,0,0))
++        # The chunk itself also looks like a valid inline text row. It must
++        # be excluded from normal exports, and its leading byte preserved.
++        chunk=make_row(b"\x04abcd")
++        regular=make_row(b"\x05hello")
++        failed=make_row(b"\x01x")
++        stub=make_row(b"\0"*6,flags=4)
++        pages=[page(1,100,1,ref),page(2,100,0x11,chunk),page(3,100,1,regular),
++               page(4,100,1,failed,False),page(5,100,1,stub)]
++        columns=[dict(name="text_value",domain=7,nullable=False,width=4000)]
++        with TemporaryDirectory() as tmp:
++            out=str(Path(tmp)/"export.sqlite")
++            with patch.object(export11,"iter_pages",return_value=iter(pages)), \
++                 patch.object(export11,"load_names",return_value={100:"test_values"}), \
++                 patch.object(export11,"load_schema",return_value={100:columns}):
++                export11.export(b"",{},out)
++            with sqlite3.connect(out) as db:
++                self.assertEqual(db.execute("SELECT * FROM test_values").fetchall(),
++                                 [("\x04abcd",),("hello",)])
++                self.assertEqual(db.execute("SELECT exported, failed, long_incomplete FROM _export_report").fetchall(),
++                                 [(2,1,0)])
++
++
++if __name__ == "__main__":
++    unittest.main()
