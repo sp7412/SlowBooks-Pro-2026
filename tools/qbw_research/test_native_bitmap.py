@@ -16,6 +16,14 @@ class BitmapTests(unittest.TestCase):
             for n in (0,1,cap//2):
                 bitmap=Bitmap(cap,frozenset(rng.sample(range(cap),min(n,cap))))
                 self.assertEqual(decode_bitmap(encode_bitmap(bitmap)),bitmap)
+    def test_dense_run_and_literals(self):
+        # 1 clear word, one literal, a repeated set run of two words,
+        # one literal and a trailing clear word. Independent byte oracle.
+        raw=struct.pack("<6I",192,129,1, (2<<7)|64|1,2,128)
+        pages=frozenset({32,129})|frozenset(range(64,128))
+        self.assertEqual(decode_bitmap(raw),Bitmap(192,pages))
+        with self.assertRaises(BitmapError):
+            decode_bitmap(raw,max_set_bits=64)
     def test_long_literal_sequence(self):
         b=Bitmap(32*300,frozenset(i*32 for i in range(300)))
         self.assertEqual(decode_bitmap(encode_bitmap(b)),b)
