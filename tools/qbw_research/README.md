@@ -14,4 +14,16 @@ Optional synthetic round-trip requires a separately obtained, trusted qbsynth in
 
 Verified locally on synthetic inputs: 343 generator tests with legacy checks and 10 new native decoder tests passed. A 3,400-page, 298,190-row (13.9 MB) fixture decoded in 68.757 s vs 312.545 s before with identical SQLite dump hashes and passing accounting checks. Wall times vary by CPU load. The benchmark supplies the synthetic fixture's C7 table; a separate generated calibration benchmark compared learned rows and hints exactly. Genuine-file validation remains outstanding.
 
-Tests: `cd tools/qbw_research && python -m unittest discover`. Future gates: license clearance, independently generated genuine files, QuickBooks Verify Data, exact financial reconciliation, mapping, transactional posting, security review. Do not merge or ship as a production feature until those gates pass.
+## Format specification and verified synthetic export
+
+See [QBW_FORMAT.md](QBW_FORMAT.md) for observed page, sector, row, catalog, long-value, index and encoding structures, evidence levels and native export gates. With the patched qbsynth package on `PYTHONPATH`, run:
+
+```sh
+python tools/qbw_research/verified_export.py decoded.sqlite rebuilt.qbw
+```
+
+The decoded-native SQLite input must carry the native decoder `_export_report`. The helper refuses failed/incomplete rows, catalog discrepancies, unknown columns, unsupported values and existing destinations. It preserves a read-only snapshot, writes a private temporary synthetic container, reads every supported record back and publishes only on full equality. Null, duplicate and exact decimal values are preserved; midnight DATE display and decimal formatting are normalized. It explicitly reports missing catalog counts. This is a **synthetic** output, not native QuickBooks compatibility. A source profile is not enough to reproduce real transactions exactly.
+
+Verified on 149 pages / 11,245 rows and 3,400 pages / 298,190 rows, each with 30 tables: every supported row and column matched on qbsynth readback; all 13 new export tests passed. Both fixtures had zero failed/incomplete rows and 30 unknown catalog row counts. The reconstructed smaller file was also decoded through the optimized research native decoder with the known synthetic calibration: identical normalized values, identical SQLite dump SHA-256 and passing accounting checks. The private genuine-file proof still requires an authorized accessible source copy, and native writing requires independent QuickBooks Desktop Verify Data and reconciliation.
+
+Tests: `cd tools/qbw_research && python -m unittest discover` (export tests skip if the optional research package is absent). Future gates: license clearance, independently generated genuine files, QuickBooks Verify Data, exact financial reconciliation, mapping, transactional posting, security review. Do not merge or ship as a production feature until those gates pass.
