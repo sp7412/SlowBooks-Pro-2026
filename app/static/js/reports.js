@@ -39,6 +39,7 @@ const ReportsPage = {
         'accountants-package':  { label: "Accountant's Package", open: (p) => ReportsPage.accountantsPackage(p) },
         'reclassify':           { label: 'Reclassify Transactions', open: (p) => ReportsPage.reclassify(p) },
         'possible-duplicates':  { label: 'Possible Duplicates', open: (p) => ReportsPage.possibleDuplicates(p) },
+        'cash-forecast':        { label: 'Cash Flow Forecast', open: () => ReportsPage.cashForecast() },
         'cash-flow':            { label: 'Cash Flow Statement', open: (p) => ReportsPage.cashFlow(p) },
         'job-profitability':    { label: () => T('Job Profitability'),  open: (p) => ReportsPage.jobProfitability(p) },
         'job-budget-vs-actual': { label: () => T('Job Budget vs Actual'), open: (p) => ReportsPage.jobBudgetVsActual(p) },
@@ -449,6 +450,7 @@ const ReportsPage = {
             card('accountants-package', "Accountant's Package", 'One zip: statements, ledger, agings, reconciliations, adjustments, exceptions and the audit log'),
             card('reclassify', 'Reclassify Transactions', 'Move many lines from one account to another, or onto a class, as one audited change'),
             card('possible-duplicates', 'Possible Duplicates', 'Bank and card entries that look entered twice: same amount, same or similar payee, a few days apart'),
+            card('cash-forecast', 'Cash Flow Forecast', 'Compare payment timing and stress scenarios'),
             card('cash-flow', 'Cash Flow', 'Operating, investing, financing'),
             card('1099-summary', '1099 Summary', 'Vendor payments for 1099 filing'),
             card('budget-vs-actual', 'Budget vs Actual', 'Monthly budget variance analysis'),
@@ -500,7 +502,7 @@ const ReportsPage = {
         'profit-loss': 'statements', 'profit-loss-detail': 'statements',
         'profit-loss-by-class': 'statements', 'profit-loss-unclassified': 'statements',
         'profit-loss-by-job': 'statements', 'balance-sheet': 'statements',
-        'cash-flow': 'statements', 'financial-statements': 'statements',
+        'cash-flow': 'statements', 'cash-forecast': 'statements', 'financial-statements': 'statements',
         'statement-of-activities': 'statements', 'statement-of-financial-position': 'statements',
         'fund-balances': 'statements', 'functional-expenses': 'statements',
         'ar-aging': 'customers', 'sales-tax': 'payroll', 'income-by-customer': 'customers',
@@ -3276,6 +3278,83 @@ const ReportsPage = {
         } catch (err) {
             plan.innerHTML = `<p style="color:var(--danger);">${escapeHtml(err.message)}</p>`;
         }
+    },
+
+    async cashForecast() {
+        openModal('Cash Flow Forecast', `
+            <form id="cash-forecast-form">
+                <div class="form-grid">
+                    <div class="form-group"><label for="forecast-days">Days</label>
+                        <select id="forecast-days"><option>30</option><option>60</option><option selected>90</option><option>180</option></select></div>
+                    <div class="form-group"><label for="forecast-reserve">Minimum cash reserve (home currency)</label>
+                        <input id="forecast-reserve" type="number" min="0" step="0.01" value="0" required></div>
+                    <div class="form-group"><label for="forecast-delay">Stress: receipt delay (days)</label>
+                        <input id="forecast-delay" type="number" min="0" max="180" value="14" required></div>
+                    <div class="form-group"><label for="forecast-percent">Stress: receipt amount (%)</label>
+                        <input id="forecast-percent" type="number" min="0" max="100" value="80" required></div>
+                </div>
+                <div class="form-group"><label for="forecast-events">Additional unbooked events (optional)</label>
+                    <textarea id="forecast-events" rows="3" placeholder="YYYY-MM-DD, inflow, 12000, Grain sale&#10;YYYY-MM-DD, outflow, 3500, Seed"></textarea>
+                    <p class="hint">One event per line: date, inflow/outflow, positive amount, label. Do not repeat an open invoice, bill or posted cash movement. Manual scenario requires bookkeeping write-role access; nothing is saved.</p>
+                </div>
+                <div class="form-actions"><button type="submit" class="btn btn-primary">Run forecast</button>
+                    <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button></div>
+            </form>
+            <div id="cash-forecast-results" aria-live="polite"></div>
+        `, { wide: true });
+        const form = $('#cash-forecast-form');
+        const result = $('#cash-forecast-results');
+        const run = async () => {
+            const button = form.querySelector('button[type="submit"]');
+            button.disabled = true;
+            result.textContent = 'Calculating…';
+            try {
+                const events = $('#forecast-events').value.split(/\r?\n/).filter(line => line.trim()).map(line => {
+                    const parts = line.split(',');
+                    if (parts.length < 4) throw new Error('Each event needs date, direction, amount and label.');
+                    return {date: parts[0].trim(), direction: parts[1].trim(), amount: parts[2].trim(), label: parts.slice(3).join(',').trim()};
+                });
+                const params = {days: Number($('#forecast-days').value),
+                    reserve: $('#forecast-reserve').value, receipt_delay_days: Number($('#forecast-delay').value),
+                    receipt_percent: Number($('#forecast-percent').value)};
+                const data = events.length
+                    ? await API.post('/reports/cash-forecast', {...params, events}, {readOnly: true})
+                    : await API.get(`/reports/cash-forecast?${new URLSearchParams(params)}`);
+                if (!result.isConnected) return;
+                const keys = ['due_date', 'pay_now', 'stress'];
+                const names = ['Pay by due date', 'Pay eligible bills early', 'Stress'];
+                const colors = ['#1677b8', '#962eb0', '#bd5710'];
+                const cash = x => escapeHtml(data.currency) + ' ' + Number(x).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+                const all = data.daily.flatMap(row => keys.map(k => Number(row[k]))).concat([Number(data.reserve), Number(data.opening_cash)]);
+                const low = Math.min(...all), high = Math.max(...all);
+                const y = value => 190 - (Number(value) - low) / (high - low || 1) * 165;
+                const x = i => 80 + i / Math.max(1, data.daily.length - 1) * 610;
+                const lines = keys.map((k, j) => `<polyline points="${data.daily.map((row,i) => `${x(i)},${y(row[k])}`).join(' ')}" fill="none" stroke="${colors[j]}" stroke-width="2.5" stroke-dasharray="${j === 1 ? '7 4' : j === 2 ? '2 4' : 'none'}"/>`).join('');
+                result.innerHTML = `
+                    <p><strong>Opening cash: ${cash(data.opening_cash)}</strong> · As of ${escapeHtml(data.as_of)}</p>
+                    <svg viewBox="0 0 710 220" role="img" aria-label="Cash balance over forecast horizon, scenario data is also in the tables below" style="width:100%;max-height:300px;">
+                        <line x1="80" y1="${y(data.reserve)}" x2="690" y2="${y(data.reserve)}" stroke="currentColor" stroke-dasharray="5 4"/>
+                        <text x="80" y="14" fill="currentColor" font-size="11">${cash(high)}</text>
+                        <text x="80" y="209" fill="currentColor" font-size="11">${cash(low)} · ${escapeHtml(data.daily[0].date)}</text>
+                        <text x="690" y="209" fill="currentColor" font-size="11" text-anchor="end">${escapeHtml(data.daily.at(-1).date)}</text>
+                        ${lines}
+                    </svg>
+                    <p>${keys.map((k,j) => `<span style="color:${colors[j]}; font-weight:bold;">${names[j]}</span>`).join(' · ')} · dashed horizontal: reserve</p>
+                    <div class="table-container"><table><thead><tr><th>Scenario</th><th>Ending cash</th><th>Minimum cash</th><th>First below reserve</th></tr></thead>
+                    <tbody>${keys.map((k,j) => `<tr><td>${names[j]}</td><td class="amount">${cash(data.scenarios[k].ending_cash)}</td><td class="amount">${cash(data.scenarios[k].minimum_cash)}</td><td>${escapeHtml(data.scenarios[k].first_below_reserve || 'None')}</td></tr>`).join('')}</tbody></table></div>
+                    <details><summary>Daily balances</summary><div class="table-container"><table><thead><tr><th>Date</th>${names.map(n => `<th>${n}</th>`).join('')}</tr></thead>
+                    <tbody>${data.daily.map(r => `<tr><td>${escapeHtml(r.date)}</td>${keys.map(k => `<td class="amount">${cash(r[k])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
+                    <details><summary>Source events (${data.events.length})</summary><div class="table-container"><table><thead><tr><th>Date</th><th>Source</th><th>Amount</th><th>Assumed credit</th></tr></thead>
+                    <tbody>${data.events.map(e => `<tr><td>${escapeHtml(e.date)}</td><td>${escapeHtml(e.kind)} ${escapeHtml(e.label)}${e.source_id ? ' #' + e.source_id : ''}${e.held ? ' (held)' : ''}</td><td class="amount">${cash(e.amount)}</td><td class="amount">${cash(e.assumed_credit_offset)}</td></tr>`).join('')}</tbody></table></div></details>
+                    <ul>${data.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul>`;
+            } catch (err) {
+                result.textContent = err.message;
+            } finally {
+                button.disabled = false;
+            }
+        };
+        form.addEventListener('submit', event => { event.preventDefault(); run(); });
+        await run();
     },
 
     async cashFlow(prefill) {
