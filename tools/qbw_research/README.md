@@ -53,3 +53,24 @@ python tools/qbw_research/native_layout.py /path/to/synthetic.qbw
 ```
 
 The result is an aggregate verification report, not a native QBW file. Native bitmap encoding, full root metadata, catalog coverage and QuickBooks Desktop open/Verify Data remain required. See [QBW_FORMAT.md](QBW_FORMAT.md) and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md).
+
+
+## Native bootstrap catalogs and bitmap codec
+
+After applying the earlier performance and integrity patches, apply these incremental patches from the qbw_tools root in order:
+
+```sh
+git apply --check /path/to/qbw-native-decoder-compressed-header.patch
+git apply /path/to/qbw-native-decoder-compressed-header.patch
+git apply --check /path/to/qbw-native-decoder-system-rows.patch
+git apply /path/to/qbw-native-decoder-system-rows.patch
+python -m unittest discover -s tests -v
+```
+
+`native_bitmap.py` decodes bounded little-endian sparse zero/all-ones runs and literal masks, and encodes equivalent research bitmaps. `native_system_catalog.py` audits SYS* bootstrap hypotheses, physical index-root links, index-column/foreign-key/object links, and table/index bitmap membership. With the patched decoder on PYTHONPATH, run it against a private fill-decoded file and legitimate calibration JSON:
+
+```sh
+python tools/qbw_research/native_system_catalog.py FILL_DECODED_FILE C7_JSON
+```
+
+Only aggregate structural results are returned; security catalog data is not exported. The genuine trial confirmed all 1,122 physical index roots and exact index map coverage, and decoded 175 table-map pairs with 170 exact header matches. A true dbspace free map and native page-0/catalog writer remain unimplemented. See [QBW_FORMAT.md](QBW_FORMAT.md) and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for the evidence, limits and validation gates.
