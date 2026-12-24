@@ -32,3 +32,24 @@ Tests: `cd tools/qbw_research && python -m unittest discover` (export tests skip
 ## Native writer and accounting staging follow-up
 
 See [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for public reader research, the native writer evidence and gaps, and the guarded SlowBooks migration plan. Added independent index construction and physical synthetic page round-trip, exact decoded-snapshot envelope export (distinct from direct verified export), and non-postable accounting staging for verified known-layout data. 18 added research tests passed. Large synthetic index trial: four indexes, 138,589 keys, 389 pages recovered exactly. The staged large ledger contained 62,268 balanced journals and 177,940 posting lines, with subledger mapping not implemented. Genuine source decode trials benefited from a public calibration candidate but remain incomplete; the direct native import/export gate remains CLOSED. No private data is retained in the repository.
+
+
+## Decoder integrity and native catalog/allocation follow-up
+
+Apply `patches/qbw-native-decoder-integrity.patch` after the performance patch, from the original qbw_tools root:
+
+```sh
+git apply --check /path/to/qbw-native-decoder-integrity.patch
+git apply /path/to/qbw-native-decoder-integrity.patch
+python -m unittest discover -s tests -v
+```
+
+The decoder records failed compressed streams as incomplete and attempts only checksum-confirmed single-chunk recovery. The new read-only `native_catalog_probe.py` reports unnamed/schema-missing page owners and confirms candidate native index-root relationships against physical headers; run with the patched decoder on PYTHONPATH, a fill-decoded file and legitimate calibration JSON. No private data is bundled.
+
+`native_layout.py` verifies fresh synthetic allocation and catalog/index coverage. With patched qbsynth on PYTHONPATH, run:
+
+```sh
+python tools/qbw_research/native_layout.py /path/to/synthetic.qbw
+```
+
+The result is an aggregate verification report, not a native QBW file. Native bitmap encoding, full root metadata, catalog coverage and QuickBooks Desktop open/Verify Data remain required. See [QBW_FORMAT.md](QBW_FORMAT.md) and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md).
