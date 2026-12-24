@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import Optional
 
 from pydantic import BaseModel, Field, StrictBool
+from app.schemas.attachments import PendingAttachmentIds
 from app.schemas.common import Discount, StrictId, StrictModel, WholeCents
 
 # Whole cents only (#747): a finer amount is refused, never rounded.
@@ -36,6 +37,7 @@ class PaymentAllocationResponse(BaseModel):
 
 
 class PaymentCreate(StrictModel):
+    pending_attachments: PendingAttachmentIds = []
     customer_id: int
     date: dt_date
     amount: PaymentAmount

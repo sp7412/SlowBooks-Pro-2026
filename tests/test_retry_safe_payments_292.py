@@ -116,8 +116,10 @@ def test_a_first_delivery_still_running_is_refused_until_it_finishes(
     inv = _invoice(client, seed_customer.id)
     body = _body(seed_customer.id, inv)
     # the twin's reservation, response not yet stored (as during its write);
-    # hashed the way the route hashes: the validated body, every field
-    digest = payload_hash(PaymentCreate(**body).model_dump())
+    # Pre-attachment requests must keep the exact same hash after #1780.
+    digest = payload_hash(
+        PaymentCreate(**body).model_dump(exclude={"pending_attachments"})
+    )
     db_session.add(
         RequestKey(
             route="POST /api/payments", key=KEY["Idempotency-Key"], payload_hash=digest

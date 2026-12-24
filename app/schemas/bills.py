@@ -346,6 +346,7 @@ class BillPaymentAllocationCreate(StrictModel):
 
 
 class BillPaymentCreate(StrictModel):
+    pending_attachments: PendingAttachmentIds = []
     vendor_id: int
     date: dt_date
     amount: BillPaymentAmount

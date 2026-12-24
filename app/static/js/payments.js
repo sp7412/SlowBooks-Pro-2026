@@ -346,6 +346,7 @@ const PaymentsPage = {
             + (keepMethod && !methods.includes(String(keepMethod))
                 ? `<option value="${escapeHtml(keepMethod)}">${escapeHtml(keepMethod)}</option>` : '');
 
+        PendingFiles.reset();
         openModal('Record Payment', `
             <form id="payment-form" onsubmit="PaymentsPage.save(event)" data-amount-form>
                 <div class="form-grid">
@@ -377,13 +378,14 @@ const PaymentsPage = {
                         <span id="keep-credit-text"></span></label>
                 </div>
                 <div id="payment-credits" style="margin-top:12px;"></div>
+                ${PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Payment</button>
                     <button type="submit" class="btn btn-primary" data-write data-save-new
                         title="Save this payment and start the next one">Save &amp; New</button>
                 </div>
-            </form>`);
+            </form>`, { onClose: () => PendingFiles.discard() });
         // If we opened from the customer details flow, the customer is
         // already selected but the change event didn't fire — trigger the
         // invoice list manually so the operator sees the unpaid invoices.
@@ -967,6 +969,7 @@ const PaymentsPage = {
     async save(e) {
         e.preventDefault();
         const form = e.target;
+        if (PendingFiles._uploading) { toast('Wait for the photo upload to finish', 'error'); return; }
         // a minus is not a payment: the server's own sentence, at the box,
         // not the Apply amounts' (the box no longer stops it, #1442)
         if (form.amount && parseFloat(form.amount.value) < 0) {
@@ -1058,6 +1061,7 @@ const PaymentsPage = {
             allocations,
             discount_account_id: discountAccountId,
             class_id: classIdFromForm(form),
+            pending_attachments: PendingFiles.ids(),
         };
 
         // more than the retainer account holds: asked, then sent with the
@@ -1109,6 +1113,7 @@ const PaymentsPage = {
                     PaymentsPage._requestKey = App.requestKey ? App.requestKey() : 'k-' + Date.now();
                 }
             }
+            PendingFiles.saved();
             PaymentsPage._requestKey = null;
             if ((typeof Replace !== 'undefined' && Replace.replacing(form)) && saved) toastPosted(`Payment voided and replaced by payment #${saved.id}`);
             else toastPosted('Payment recorded');

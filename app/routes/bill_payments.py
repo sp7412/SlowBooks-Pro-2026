@@ -33,6 +33,7 @@ from app.services.check_numbers import refuse_duplicate
 from app.services.closing_date import check_closing_date
 from app.services.dimensions import require_dimensions
 from app.services import request_keys
+from app.services import pending_attachments
 from app.services.audit import _actor
 from app.services.bill_holds import held_message, refuse_if_draft, refuse_if_held
 from app.services import program_holds
@@ -170,10 +171,17 @@ def create_bill_payment(
     # A retry of a request whose response was lost must not pay the bill
     # twice (#292): an Idempotency-Key header names the intended payment
     replay = request_keys.reserve(
-        db, request, "POST /api/bill-payments", data.model_dump(), _actor(db)
+        db,
+        request,
+        "POST /api/bill-payments",
+        data.model_dump(
+            exclude={"pending_attachments"} if not data.pending_attachments else set()
+        ),
+        _actor(db),
     )
     if replay is not None and not isinstance(replay, request_keys.Reservation):
         return replay
+    pending = pending_attachments.take(db, data.pending_attachments)
 
     vendor = db.query(Vendor).filter(Vendor.id == data.vendor_id).first()
     if not vendor:
@@ -500,6 +508,7 @@ def create_bill_payment(
     resp = _validated(db, payment)
     resp.vendor_name = vendor.name
     resp.discounts = _discounts(db, payment)
+    pending_attachments.bind(db, pending, "bill_payment", payment.id)
     request_keys.finish(db, replay, 201, resp.model_dump(mode="json"), response)
     db.commit()
     return resp

@@ -4643,8 +4643,10 @@ const Replace = {
  */
 const PendingFiles = {
     _files: [],
+    _generation: 0,
+    _uploading: false,
 
-    reset() { PendingFiles._files = []; },
+    reset() { PendingFiles.discard(); },
     ids() { return PendingFiles._files.map(f => f.id); },
 
     stripHtml() {
@@ -4655,6 +4657,8 @@ const PendingFiles = {
             <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
                 <input type="file" id="pending-attach-file" aria-label="File to attach" style="font-size:11px;">
                 <button type="button" class="btn btn-sm btn-secondary" onclick="PendingFiles.add()">Attach</button>
+                <label class="btn btn-sm btn-secondary" for="pending-attach-camera">Take photo</label>
+                <input type="file" id="pending-attach-camera" aria-label="Take document photo" accept="image/jpeg,image/png,image/webp" capture="environment" onchange="PendingFiles.add(this)" style="max-width:190px;font-size:11px;">
                 <span style="font-size:11px; color:var(--gray-600);">Attached when you save.</span>
             </div>
         </div>`;
@@ -4677,9 +4681,17 @@ const PendingFiles = {
         if (el) el.innerHTML = PendingFiles.listHtml(PendingFiles._files);
     },
 
-    async add() {
-        const input = $('#pending-attach-file');
+    async add(cameraInput = null) {
+        const input = cameraInput || $('#pending-attach-file');
         if (!input?.files[0]) { toast('Select a file first', 'error'); return; }
+        if (PendingFiles._uploading) { toast('Wait for the current upload', 'error'); return; }
+        const form = input.closest('form');
+        const submits = form ? [...form.querySelectorAll('button[type="submit"]')] : [];
+        const buttons = submits.filter(b => !b.disabled);
+        if (submits.length && !buttons.length) { toast('Wait for the current save to finish', 'error'); return; }
+        const generation = PendingFiles._generation;
+        PendingFiles._uploading = true;
+        buttons.forEach(b => b.disabled = true);
         const fd = new FormData();
         fd.append('file', input.files[0]);
         try {
@@ -4687,10 +4699,22 @@ const PendingFiles = {
             try { resp = await API.fetch('/api/attachments/pending', { method: 'POST', body: fd }); }
             catch (err) { throw new Error("SlowBooks Pro isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro."); }
             if (!resp.ok) throw new Error(await API.responseError(resp, 'Upload failed'));
-            PendingFiles._files.push(await resp.json());
+            const file = await resp.json();
+            if (generation !== PendingFiles._generation || !input.isConnected) {
+                API.del(`/attachments/pending/${encodeURIComponent(file.id)}`).catch(() => {});
+                return;
+            }
+            PendingFiles._files.push(file);
             input.value = '';
             PendingFiles.render();
-        } catch (err) { toast(err.message, 'error'); }
+        } catch (err) {
+            if (generation === PendingFiles._generation) toast(err.message, 'error');
+        } finally {
+            if (generation === PendingFiles._generation) {
+                PendingFiles._uploading = false;
+                buttons.forEach(b => { if (b.isConnected) b.disabled = false; });
+            }
+        }
     },
 
     // taken off the form: gone from the list at once; the server's copy is
@@ -4702,13 +4726,15 @@ const PendingFiles = {
     },
 
     // the create answered: the files are the document's now
-    saved() { PendingFiles._files = []; },
+    saved() { PendingFiles._files = []; PendingFiles._generation++; PendingFiles._uploading = false; },
 
     // the form closed without saving. Runs as the dialog closes, so it
     // never throws or waits.
     discard() {
         const ids = PendingFiles.ids();
         PendingFiles._files = [];
+        PendingFiles._generation++;
+        PendingFiles._uploading = false;
         for (const id of ids) {
             try { API.del(`/attachments/pending/${encodeURIComponent(id)}`).catch(() => {}); } catch (e) { /* ages out */ }
         }
@@ -4815,6 +4841,8 @@ const RecordAttachments = {
             <div style="display:flex; gap:6px; align-items:center;" data-write>
                 <input type="file" id="${escapeHtml(type)}-attach-file" aria-label="File to attach" style="font-size:11px;">
                 <button type="button" class="btn btn-sm btn-secondary" onclick="RecordAttachments.upload(this)">Attach</button>
+                <label for="${escapeHtml(type)}-attach-camera">Take photo</label>
+                <input type="file" id="${escapeHtml(type)}-attach-camera" aria-label="Take payment document photo" accept="image/jpeg,image/png,image/webp" capture="environment" onchange="RecordAttachments.upload(this, true)">
             </div>
         </div>`;
     },
@@ -4837,9 +4865,9 @@ const RecordAttachments = {
         } catch (e) { el.textContent = ''; }
     },
 
-    async upload(button) {
+    async upload(button, camera = false) {
         const box = button.closest('.record-attachments');
-        const input = box.querySelector('input[type="file"]');
+        const input = camera ? button : box.querySelector('input[type="file"]');
         if (!input || !input.files[0]) { toast('Select a file first', 'error'); return; }
         const fd = new FormData();
         fd.append('file', input.files[0]);

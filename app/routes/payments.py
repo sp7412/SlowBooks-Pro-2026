@@ -45,6 +45,7 @@ from app.services.payments.clearing import (
     is_fee_line,
 )
 from app.services import cash_basis, processing_fees, request_keys
+from app.services import pending_attachments
 from app.services.audit import _actor
 from app.schemas.common import BIGINT_MAX
 
@@ -225,10 +226,17 @@ def create_payment(
     # payment twice (#292): an Idempotency-Key header names the intended
     # payment, and its answer is kept with it.
     replay = request_keys.reserve(
-        db, request, "POST /api/payments", data.model_dump(), _actor(db)
+        db,
+        request,
+        "POST /api/payments",
+        data.model_dump(
+            exclude={"pending_attachments"} if not data.pending_attachments else set()
+        ),
+        _actor(db),
     )
     if replay is not None and not isinstance(replay, request_keys.Reservation):
         return replay
+    pending = pending_attachments.take(db, data.pending_attachments)
     customer = db.query(Customer).filter(Customer.id == data.customer_id).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
@@ -552,6 +560,7 @@ def create_payment(
     db.flush()
     db.refresh(payment)
     resp = _response(payment, customer.name)
+    pending_attachments.bind(db, pending, "payment", payment.id)
     request_keys.finish(db, replay, 201, resp.model_dump(mode="json"), response)
     db.commit()
     return resp

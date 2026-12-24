@@ -1263,6 +1263,7 @@ const BillsPage = {
             ? `<p id="pay-only-vendor" style="margin:0 0 8px; font-size:12px; color:var(--text-muted);">${escapeHtml(onlyVendor)}'s open bills. <a href="javascript:void(0)" onclick="BillsPage.showPayForm()">Show every vendor's</a></p>`
             : '';
 
+        PendingFiles.reset();
         openModal('Pay Bills', `
             <form onsubmit="BillsPage.savePay(event)" data-amount-form>
                 <div class="form-grid">
@@ -1288,11 +1289,13 @@ const BillsPage = {
                 <div class="form-group" id="pay-discount-account-row" hidden style="margin-top:8px; max-width:360px;">
                     <label for="pay-discount-account">Discount account ${hint('Where the discounts we take post, as a vendor credit applied to each bill.', 'Discount account')}</label>
                     <select id="pay-discount-account" data-no-search>${PaymentTerms.discountAccountOptions(allAccounts, 'purchases')}</select></div>
+                ${PendingFiles.stripHtml()}
+                <p class="hint">Attach photos before saving a payment to a single vendor. For multiple vendors, attach to each saved payment.</p>
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Pay Selected Bills</button>
                 </div>
-            </form>`);
+            </form>`, { onClose: () => PendingFiles.discard() });
 
         // Auto-fill payment amount on check: the balance less the
         // discount the vendor's terms offer while its date has not passed
@@ -1344,6 +1347,7 @@ const BillsPage = {
     async savePay(e) {
         e.preventDefault();
         const form = e.target;
+        if (PendingFiles._uploading) { toast('Wait for the photo upload to finish', 'error'); return; }
         // a Discount or Payment figure finer than a cent, or a minus, at its
         // box (#1442): each vendor's total is added up from them
         if (AmountProblem.rows(form, $$('.pay-discount, .pay-amount'))) return;
@@ -1368,6 +1372,7 @@ const BillsPage = {
             }
         });
         if (byVendor.size === 0) { toast('Select bills to pay', 'error'); return; }
+        if (byVendor.size > 1 && PendingFiles.ids().length) { toast('Attach a photo to one vendor payment at a time.', 'error'); return; }
         // a discount comes with a payment on its bill (#664)
         const unpaid = [...byVendor.values()].flatMap(v => v.allocations).find(a => a.discount && !(a.amount > 0));
         if (unpaid) {
@@ -1423,6 +1428,7 @@ const BillsPage = {
                     allocations: v.allocations,
                     discount_account_id: v.discounted ? discountAccountId : null,
                     class_id: classIdFromForm(form),
+                    pending_attachments: PendingFiles.ids(),
                 };
                 if (v.coiExpires && v.coiExpires < form.date.value) body.coi_override = true;
                 // a check number the paying account already has (#481):
@@ -1445,6 +1451,7 @@ const BillsPage = {
                 paid.push(v.name);
                 written.push(done.id);
             }
+            PendingFiles.saved();
             BillsPage._payKey = null;
             if ((typeof Replace !== 'undefined' && Replace.replacing(form))) toastPosted(`Bill payment voided and replaced by bill payment #${written[0]}`);
             else toastPosted(byVendor.size > 1 ? `Bills paid: ${byVendor.size} payments, one per vendor` : 'Bills paid');
