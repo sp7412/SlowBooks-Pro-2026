@@ -1,5 +1,5 @@
 import struct,random,unittest
-from native_bitmap import Bitmap,BitmapError,decode_bitmap,encode_bitmap
+from native_bitmap import Bitmap,BitmapError,decode_bitmap,encode_bitmap,decode_bitmap_prefix
 
 class BitmapTests(unittest.TestCase):
     def test_known_synthetic_runs(self):
@@ -7,6 +7,11 @@ class BitmapTests(unittest.TestCase):
         # word3 bit1/31, two trailing zero words.
         raw=struct.pack("<6I",192,1,1<<7,(2<<7)|1,(1<<1)|(1<<31),2<<7)
         self.assertEqual(decode_bitmap(raw),Bitmap(192,frozenset({7,97,127})))
+    def test_prefix(self):
+        bitmap=Bitmap(64,frozenset({1,34}))
+        b=encode_bitmap(bitmap)
+        self.assertEqual(decode_bitmap_prefix(b+b"unrelated"),(bitmap,len(b)))
+        with self.assertRaises(BitmapError):decode_bitmap_prefix(b[:-1])
     def test_empty(self):
         self.assertEqual(decode_bitmap(bytes(4)),Bitmap(0,frozenset()))
         self.assertEqual(decode_bitmap(encode_bitmap(Bitmap(257,frozenset()))),Bitmap(257,frozenset()))
