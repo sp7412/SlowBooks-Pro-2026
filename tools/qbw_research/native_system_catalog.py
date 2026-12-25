@@ -158,10 +158,10 @@ def audit_maps(records,pages,expected, *, index=False):
     counts["groups"]=len(groups)
     return dict(counts)
 
-def run_audit(data,pages,names,schemas):
+def run_audit(data,pages,names,schemas,c7=None):
     import schema11 as s
     from forward11 import forwarding, live_rows
-    from dbspace11 import free_map, MapError, head_sectors
+    from dbspace11 import free_map, MapError, head_sectors, regional_planes, last_plane_zero_candidates
     try:
         allocation=free_map(data)
     except MapError:
@@ -300,6 +300,18 @@ def run_audit(data,pages,names,schemas):
         expected_bootstrap={p.pn for p in owner_pages.get(1,[])}
         special["bootstrap_exact"] = int(bool(bootstrap) and bootstrap==expected_bootstrap)
         special["bootstrap_free_conflicts"]=len(bootstrap&allocation.free_pages)
+    plane_report={}
+    if allocation:
+        planes=regional_planes(data,allocation)
+        plane_report={"set_bits":[len(p) for p in planes],
+                      "outside_file":[sum(v>=allocation.page_count for v in p) for p in planes],
+                      "nested_category_differences":[len(planes[i]-planes[i+1]) for i in range(1,4)],
+                      "row_header_categories_checked":len(pages),
+                      "row_header_category_matches":sum(
+                          all((pn in planes[k])==((p.kind&15)<k) for k in range(1,5))
+                          for pn,p in pages.items()),
+                      "plane6_long_kind20":sum(pn in pages and pages[pn].kind==20 for pn in planes[6])}
+        if c7:plane_report["eighth_plane_unique_zero_candidates"]=last_plane_zero_candidates(data,allocation,c7)
     missing={owner for owner in owner_pages if owner>=3 and (owner not in names or not schemas.get(owner))}
     return {"system_catalogs":catalog_counts,"missing_owner_count":len(missing),
             "missing_owners_with_schema_hypothesis":len(missing&derived.keys()),
@@ -313,7 +325,7 @@ def run_audit(data,pages,names,schemas):
                            "unclassified_headers":unclassified,
                            "metadata_headers":{f"{typ}:{marker}":count for (typ,marker),count in metadata.items()},
                            "physically_accounted_pages":len(all_claimed)+sum(metadata.values()),
-                           "special_bitmaps":dict(special)},
+                           "special_bitmaps":dict(special),"regional_planes":plane_report},
             "native_catalog_complete":False}
 
 if __name__=="__main__":
@@ -328,4 +340,4 @@ if __name__=="__main__":
     rowpage11.learn_flip(data);rowpage11.learn_d_hints(data,c7)
     pages={p.pn:p for p in page11.iter_pages(data,c7=c7)}
     print(json.dumps(run_audit(data,pages,schema11.load_names(data,c7,pages=pages.values()),
-                              schema11.load_schema(data,c7,pages=pages.values())),sort_keys=True))
+                              schema11.load_schema(data,c7,pages=pages.values()),c7),sort_keys=True))
