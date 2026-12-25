@@ -22,3 +22,23 @@ class ResearchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inspect(source, source)
             self.assertEqual(source.read_bytes(), bytes(PAGE))
+
+    def test_late_destination_never_replaced(self):
+        import os
+        from unittest.mock import patch
+        from qbw_research import publish_copy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "source.qbw"
+            dest = Path(tmp) / "dest.qbw"
+            result.write_bytes(b"verified")
+            link = os.link
+
+            def concurrent(source, target):
+                dest.write_bytes(b"existing")
+                link(source, target)
+
+            with patch("qbw_research.os.link", side_effect=concurrent), self.assertRaises(FileExistsError):
+                publish_copy(result, dest)
+            self.assertEqual(dest.read_bytes(), b"existing")
+            self.assertEqual(set(Path(tmp).iterdir()), {result, dest})

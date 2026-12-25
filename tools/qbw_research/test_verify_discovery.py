@@ -26,6 +26,8 @@ class VerifyDiscovery(unittest.TestCase):
             db.execute("CREATE TABLE _allocation_report(metric,count)")
             db.executemany("INSERT INTO _allocation_report VALUES(?,?)",[("synthetic_fixture",1),("verified_layout",1)])
             db.execute("CREATE TABLE _forwarding_report(metric,count)")
+            db.executemany("INSERT INTO _forwarding_report VALUES(?,0)",
+                           [(k,) for k in ("stubs","resolved","unresolved","duplicate_roots","chunk_target_conflicts")])
             db.execute("CREATE TABLE _export_report(table_name,exported,failed,catalog_rows,long_incomplete)")
             db.execute("INSERT INTO _export_report VALUES('samples',3,0,3,0)")
     def tearDown(self):

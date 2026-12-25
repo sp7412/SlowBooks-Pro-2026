@@ -17,25 +17,7 @@ from qbsynth.qbw.reader import export_sqlite
 from qbsynth.qbw.rows import enc_value
 from qbsynth.qbw.writer import write_qbw
 
-REPORT = "_export_report"
-DIAGNOSTIC_TABLES = (REPORT, "_forwarding_report", "_allocation_report")
-
-
-class VerificationError(ValueError):
-    pass
-
-
-def quote(name):
-    return '"' + name.replace('"', '""') + '"'
-
-
-def tables(db):
-    return {
-        name: [row[1] for row in db.execute(f"PRAGMA table_info({quote(name)})")]
-        for (name,) in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN (?,?,?) ORDER BY rowid", DIAGNOSTIC_TABLES
-        )
-    }
+from snapshot_checks import REPORT, VerificationError, check_native_report, quote, tables
 
 
 def canonical(col, value):
@@ -59,38 +41,6 @@ def rows(db, name, columns):
             yield tuple(canonical(c, v) for c, v in zip(columns, row, strict=True))
         except (ValueError, TypeError, OverflowError) as exc:
             raise VerificationError("unsupported source value, export aborted") from exc
-
-
-def check_native_report(db, names):
-    fields = {r[1] for r in db.execute(f"PRAGMA table_info({quote(REPORT)})")}
-    required = {"table_name", "exported", "failed", "catalog_rows", "long_incomplete"}
-    if not required <= fields:
-        raise VerificationError("native decoder completeness report missing or unsupported")
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='_forwarding_report' AND type='table'").fetchone():
-        metrics = dict(db.execute("SELECT metric,count FROM _forwarding_report"))
-        if metrics.get("unresolved", 0) or metrics.get("duplicate_roots", 0) or metrics.get("cycles", 0) or metrics.get("chunk_target_conflicts", 0):
-            raise VerificationError("native forwarding pointers unresolved")
-    seen = set()
-    unknown_catalog_counts = 0
-    for name, count, failed, catalog, partial in db.execute(
-        f"SELECT table_name,exported,failed,catalog_rows,long_incomplete FROM {quote(REPORT)}"
-    ):
-        if name is None or name in seen or failed != 0 or partial != 0:
-            raise VerificationError("native decoder reports failed or ambiguous records")
-        seen.add(name)
-        if catalog is None:
-            unknown_catalog_counts += 1
-        elif catalog != count:
-            raise VerificationError("native decoder catalog count differs")
-        if name in names:
-            actual = db.execute(f"SELECT count(*) FROM {quote(name)}").fetchone()[0]
-            if actual != count:
-                raise VerificationError("native decoder row count differs")
-        elif count != 0:
-            raise VerificationError("native decoder reports missing table")
-    if not names.keys() <= seen:
-        raise VerificationError("native decoder report does not cover all tables")
-    return unknown_catalog_counts
 
 
 def verified_export(source, destination, *, key_seed=1, native_report=True):

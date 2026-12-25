@@ -16,10 +16,7 @@ import sqlite3
 from qbsynth.fileio import open_sqlite_readonly
 from qbsynth.qbw.schema import classify
 from verified_export import canonical, quote, tables
-
-
-class VerificationError(ValueError):
-    pass
+from snapshot_checks import forwarding, metrics as read_metrics, check_native_report, VerificationError
 
 
 def digest(path):
@@ -32,12 +29,14 @@ def digest(path):
 
 def verify(source, decoded, *, fixture_path=None, manifest=None):
     """Compare full record multisets without relying on physical row order."""
+    if Path(source).samefile(decoded):
+        raise VerificationError("source and decoded files must be distinct")
     provenance=False
     if manifest is not None:
         if (fixture_path is None or not isinstance(manifest,dict) or
                 manifest.get("format")!="qbsynth-discovery" or
                 manifest.get("sha256")!=digest(fixture_path) or
-                manifest.get("pages")!=Path(fixture_path).stat().st_size//4096 or
+                Path(fixture_path).stat().st_size != manifest.get("pages", 0)*4096 or
                 manifest.get("reference_verified") is not True):
             raise VerificationError("external fixture provenance mismatch")
         provenance=True
@@ -50,26 +49,19 @@ def verify(source, decoded, *, fixture_path=None, manifest=None):
         names=tables(a)
         if not names or tables(b)!=names:
             raise VerificationError("table or column mismatch")
-        metrics=dict(b.execute("SELECT metric,count FROM _allocation_report"))
+        metrics=read_metrics(b,"_allocation_report")
         if not provenance and metrics.get("synthetic_fixture")!=1:
             raise VerificationError("unlabeled fixtures require their external provenance")
         if provenance and metrics.get("native_candidate")!=1 and metrics.get("synthetic_fixture")!=1:
             raise VerificationError("reader did not recognize native-style layout")
         if metrics.get("verified_layout")!=1:
             raise VerificationError("no validated allocation layout")
-        observed={}
-        for name,exported,failed,catalog,incomplete in b.execute(
-                "SELECT table_name,exported,failed,catalog_rows,long_incomplete FROM _export_report"):
-            if name in observed:
-                raise VerificationError("duplicate report owner")
-            if failed or incomplete or catalog!=exported or name not in names:
-                raise VerificationError("unreconciled report or unknown accounting table")
-            observed[name]=exported
+        if check_native_report(b,names):
+            raise VerificationError("missing catalog counts")
+        observed=dict(b.execute("SELECT table_name,exported FROM _export_report"))
         if set(observed)!=set(names):
             raise VerificationError("report does not cover every source table")
-        forward=dict(b.execute("SELECT metric,count FROM _forwarding_report"))
-        if any(forward.get(key,0) for key in ("unresolved","cycles","duplicate_roots","chunk_target_conflicts")):
-            raise VerificationError("unresolved references")
+        forwarding(b)
         total=0;cells=0
         for name,fields in names.items():
             cols=[classify(field) for field in fields]

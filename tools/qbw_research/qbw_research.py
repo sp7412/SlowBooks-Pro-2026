@@ -14,10 +14,13 @@ MARK = b"Sybase Inc., Copyright (c)20"
 
 def snapshot(source, target):
     # Reject special files and symlinks; bound input even if it grows.
-    fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    original = os.lstat(source)
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError("expected regular input file")
+    fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "rb") as src, open(target, "xb") as dst:
         before = os.fstat(src.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > LIMIT:
+        if not os.path.samestat(original, before) or before.st_size > LIMIT:
             raise ValueError("expected regular file of at most 64 MiB")
         digest = hashlib.sha256()
         size = 0
@@ -28,6 +31,8 @@ def snapshot(source, target):
             digest.update(chunk)
             dst.write(chunk)
         after = os.fstat(src.fileno())
+        if not os.path.samestat(after, os.lstat(source)):
+            raise ValueError("source replaced during snapshot")
         if size != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError("source changed during snapshot")
     return digest.hexdigest(), size
@@ -82,18 +87,20 @@ def inspect(source, output=None):
             raise ValueError("decoded tables differ; no output published")
         # Stage in destination directory and atomically link without replacement.
         dest = Path(output)
-        with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".qbw-", delete=False) as stage:
-            staged = Path(stage.name)
-            try:
-                with result.open("rb") as src:
-                    shutil.copyfileobj(src, stage)
-                stage.flush()
-                os.fsync(stage.fileno())
-                os.link(staged, dest)
-            finally:
-                staged.unlink(missing_ok=True)
+        publish_copy(result, dest)
         report.update({"tables": len(counts), "rows": sum(counts.values()), "round_trip": "synthetic-only"})
         return report
+
+def publish_copy(result, dest):
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".qbw-") as tmp:
+        staged = Path(tmp) / "verified.qbw"
+        with result.open("rb") as src, staged.open("xb") as stage:
+            os.chmod(staged, 0o600)
+            shutil.copyfileobj(src, stage)
+            stage.flush()
+            os.fsync(stage.fileno())
+        os.link(staged, dest)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

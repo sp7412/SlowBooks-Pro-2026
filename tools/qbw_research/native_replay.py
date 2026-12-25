@@ -11,11 +11,8 @@ import datetime
 from decimal import Decimal, localcontext
 import os, sqlite3, struct, tempfile
 from pathlib import Path
-import schema11 as s
-import rowpage11 as rp
-from forward11 import forwarding, live_rows
 from native_dataset import resolve_dataset
-from export11 import sql_value
+from snapshot_checks import check_native_report, forwarding as checked_forwarding, tables as sql_tables
 
 
 class ReplayError(ValueError):
@@ -23,6 +20,7 @@ class ReplayError(ValueError):
 
 
 def text_bytes(value):
+    import schema11 as s
     if isinstance(value,bytes):
         return value
     return b"".join(bytes([ord(ch)]) if ord(ch) <= 255 and ord(ch) in s.CP1252_UNDEFINED else ch.encode("cp1252") for ch in value)
@@ -47,6 +45,7 @@ def numeric_bytes(value, length, ctrl):
 
 def capture(row,cols):
     """Find the same accepted walk as schema11, retaining only layout choices."""
+    import schema11 as s
     r=s.strip_extra(row);n=len(r)
     for extended,max_drop in ((False,16),(True,0)):
         if extended and not any(c["domain"] in s.TEXT and 0<=c["width"]<=255 for c in cols):
@@ -80,6 +79,7 @@ def capture(row,cols):
 
 
 def encode_value(v,c,form):
+    import schema11 as s
     dom=c["domain"]
     if form and form[0]=="ref":
         _,ref,ctrl=form
@@ -130,25 +130,56 @@ def quote(name):
     return '"'+name.replace('"','""')+'"'
 
 
-def rebuild_rows(filled,pages,db,c7):
-    """Return rebuilt logical row buffers, checking all SQL values in order."""
-    dataset=resolve_dataset(filled,pages)
-    pages=dataset.pages
-    names,schema=dataset.names,dataset.schemas
-    targets,stubs,_=forwarding(pages)
-    report=Counter();buffers={};by_table=defaultdict(list);chunks=set()
-    tables={}
-    seen=set()
-    for name,tid,count,failed,catalog,partial in db.execute("SELECT * FROM _export_report"):
-        if (type(count) is not int or count<0 or failed!=0 or partial!=0 or count!=catalog
-                or names.get(tid)!=name or tid in seen or name in tables):
+def replay_tables(db, dataset, forward_report):
+    """Bind report, SQLite inventory and live source evidence before replay."""
+    names = dataset.names
+    schema = dataset.schemas
+    ordinary = {
+        tid for tid, name in names.items()
+        if tid not in (dataset.table_owner, dataset.column_owner)
+        and not name.upper().startswith("ISYS")
+    }
+    live = {page.owner for page in dataset.pages.values()}
+    if any(tid not in names or not schema.get(tid) for tid in live):
+        raise ReplayError("missing live page definition")
+    typed = dataset.evidence.counts
+    required = ordinary & (live | set(typed))
+    fields = sql_tables(db)
+    if check_native_report(db, fields):
+        raise ReplayError("unknown catalog count")
+    if checked_forwarding(db) != {**forward_report, "chunk_target_conflicts": 0}:
+        raise ReplayError("forwarding evidence differs from live pages")
+    seen = set()
+    tables = {}
+    for name, tid, count in db.execute("SELECT table_name,table_id,exported FROM _export_report"):
+        if (tid not in ordinary or names[tid] != name or tid in seen or
+                (tid in typed and count != typed[tid])):
             raise ReplayError("source export not reconciled with discovered catalog")
         seen.add(tid)
-        if count:
-            tables[name]=tid
-        elif db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()[0]:
-            if db.execute("SELECT count(*) FROM "+quote(name)).fetchone()[0]:
-                raise ReplayError("unexpected rows in empty source table")
+        if schema.get(tid):
+            if fields.get(name) != [col["name"] for col in schema[tid]]:
+                raise ReplayError("missing or changed SQL schema")
+            # Walk even zero-count tables so an incorrect count cannot hide live rows.
+            tables[name] = tid
+        elif count or name in fields:
+            raise ReplayError("missing catalog schema")
+    if not required <= seen or not tables:
+        raise ReplayError("incomplete source catalog coverage")
+    return tables
+
+
+def rebuild_rows(filled,pages,db,c7):
+    """Return rebuilt logical row buffers, checking all SQL values in order."""
+    import schema11 as s
+    from forward11 import forwarding, live_rows
+    from export11 import sql_value
+
+    dataset=resolve_dataset(filled,pages)
+    pages=dataset.pages
+    schema=dataset.schemas
+    targets,stubs,forward_report=forwarding(pages)
+    report=Counter();buffers={};by_table=defaultdict(list);chunks=set()
+    tables = replay_tables(db, dataset, forward_report)
     for p in sorted(pages.values(),key=lambda p:p.pn):
         if p.owner in tables.values():by_table[p.owner].append(p)
     # Determine actual long chunks before matching SQL order.
@@ -162,6 +193,8 @@ def rebuild_rows(filled,pages,db,c7):
                 if rec:
                     for v in rec.values():
                         if isinstance(v,s.LongRef):chunks.update(s.chunk_slots(pages,v))
+    if targets & chunks:
+        raise ReplayError("forwarding target overlaps a long-value chunk")
     for name,tid in tables.items():
         cols=schema[tid]
         cur=iter(db.execute("SELECT * FROM "+quote(name)+" ORDER BY rowid"))
@@ -247,6 +280,7 @@ def reencode_head(lp,original_fill,pn):
     evidence of the inverse. Identically zero/symmetric sectors may admit
     multiple equivalent shifts; those regenerate the same physical bytes.
     """
+    import rowpage11 as rp
     r0=rp.find_r0(original_fill[:512],pn)
     if r0 is None or rotate_right(lp[:512],r0)!=original_fill[:512]:
         raise ReplayError("page anchor or sector zero differs")
@@ -267,6 +301,7 @@ def reencode_head(lp,original_fill,pn):
 def reencode_page(lp,original_fill,pn,c7):
     """Regenerate a page using exact source-byte checks, not a fixed cutoff."""
     head=reencode_head(lp,original_fill,pn)
+    import rowpage11 as rp
     r0=rp.find_r0(original_fill[:512],pn)
     # Both parity conventions and both half-sector orientations are
     # bounded hypotheses; accept only the one reproducing every byte.
@@ -320,18 +355,20 @@ def replay(filled,pages,db,c7,k,steps,source,destination):
     if output!=source:raise ReplayError("physical reconstruction differs")
     target=Path(destination)
     # Caller chooses a new local path; never replace a source or overwrite.
-    with tempfile.NamedTemporaryFile(prefix=".native-replay-",dir=target.absolute().parent,delete=False) as f:
-        staged=Path(f.name)
-        try:
-            f.write(output);f.flush();os.fsync(f.fileno())
-            os.link(staged,target)  # exclusive atomic publication
-        finally:
-            staged.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".native-replay-", dir=target.absolute().parent) as tmp:
+        staged = Path(tmp) / "verified.qbw"
+        with staged.open("xb") as f:
+            os.chmod(staged, 0o600)
+            f.write(output)
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(staged, target)  # exclusive atomic publication after close
     return {**report,"physical_pages":len(output)//4096,"byte_identical":True,
             "source_template_required":True,"independent_native_export":False}
 
 def main():
     import argparse,json
+    import rowpage11 as rp
     import fill11,page11
     from contextlib import closing
     p=argparse.ArgumentParser(description=__doc__)

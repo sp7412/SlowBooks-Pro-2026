@@ -12,8 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
-import ledger11
-import check11
+from snapshot_checks import metrics, forwarding, VerificationError
 
 REPORTS={"_export_report","_forwarding_report","_allocation_report"}
 REQUIRED={"abmc_account_user","abmc_account_internal","abmc_customer_internal","abmc_vendor_internal"}
@@ -31,24 +30,27 @@ def gate(db):
         raise PreviewError("required reports or accounts missing")
     if db.execute("PRAGMA integrity_check").fetchone()!=("ok",):
         raise PreviewError("source integrity check failed")
-    allocation=dict(db.execute("SELECT metric,count FROM _allocation_report"))
-    forward=dict(db.execute("SELECT metric,count FROM _forwarding_report"))
+    try:
+        allocation = metrics(db, "_allocation_report")
+        forward = forwarding(db)
+    except VerificationError as exc:
+        raise PreviewError("invalid diagnostic reports") from exc
     if allocation.get("synthetic_fixture") not in (None,0):
         raise PreviewError("synthetic fixture cannot be imported as native QuickBooks data")
     if "native_candidate" in allocation and allocation["native_candidate"]!=1:
         raise PreviewError("source not classified as a native QuickBooks candidate")
     if allocation.get("verified_layout")!=1 or type(allocation.get("free_pages")) is not int or allocation["free_pages"]<0:
         raise PreviewError("unverified dbspace allocation")
-    if not {"stubs","resolved","unresolved","duplicate_roots","chunk_target_conflicts"}<=forward.keys():
-        raise PreviewError("incomplete forwarding report")
-    if any(forward.get(k,0)!=0 for k in ("unresolved","duplicate_roots","cycles","chunk_target_conflicts")):
-        raise PreviewError("unresolved forwarding or chunk conflicts")
+    ids=set()
     rows={}
     for n,tid,exported,failed,catalog,partial in db.execute(
         "SELECT table_name,table_id,exported,failed,catalog_rows,long_incomplete FROM _export_report"
     ):
         if not isinstance(n,str) or n in rows or type(exported) is not int or exported<0 or failed!=0 or partial!=0 or exported!=catalog:
             raise PreviewError("unreconciled row count")
+        if type(tid) is not int or tid<0 or tid in ids or any(type(i) is not int for i in (failed,catalog,partial)):
+            raise PreviewError("invalid report identity or counters")
+        ids.add(tid)
         rows[n]=exported
         if n in names:
             if db.execute('SELECT count(*) FROM "'+n+'"').fetchone()[0]!=exported:
@@ -63,6 +65,8 @@ def gate(db):
 
 
 def reconciliation(db):
+    import ledger11
+    import check11
     ledger11.NOT_CENTS.clear()
     entries=ledger11.entries(db);names=ledger11.Names(db)
     # Legacy checker prints balances/identifiers on failure; never expose
@@ -71,7 +75,7 @@ def reconciliation(db):
         failures=[check11.check_transactions(entries),check11.check_accounts(db,entries,names),
                   check11.check_customers(db,entries,names),check11.check_vendors(db,entries,names),
                   check11.check_open_items(db,entries,names)]
-    if any(failures):
+    if any(failures) or ledger11.NOT_CENTS:
         raise PreviewError("accounting reconciliation failed")
     return {"posting_entries":len(entries),
             "account_balances":db.execute("SELECT count(*) FROM abmc_account_internal").fetchone()[0],

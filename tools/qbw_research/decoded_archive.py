@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import closing
-import hashlib
 import itertools
 import json
 import os
@@ -17,9 +16,7 @@ import sqlite3
 import struct
 import tempfile
 
-from qbsynth.fileio import check_qbw_path, open_sqlite_readonly
-from qbsynth.qbw.writer import write_qbw
-from qbsynth.qbw.reader import export_sqlite
+
 
 VERSION = "decoded-sqlite-envelope-v1"
 
@@ -47,6 +44,18 @@ def value(v):
 
 
 def unpack(v):
+    if not isinstance(v, list):
+        raise ArchiveError("invalid encoded cell")
+    try:
+        result = _decode_cell(v)
+        if value(result) != v or (type(result) is float and result != result):
+            raise ArchiveError("lossy or noncanonical cell")
+        return result
+    except (TypeError, ValueError, struct.error):
+        raise ArchiveError("invalid encoded cell") from None
+
+
+def _decode_cell(v):
     if v == ["n"]: return None
     if len(v) != 2: raise ArchiveError("invalid cell")
     k, data = v
@@ -80,11 +89,11 @@ def read_records(db):
         db.execute("SELECT record_id,chunk_id,value FROM archive_chunks ORDER BY record_id,chunk_id"),
         key=lambda row:row[0],
     ):
-        if rid != expected: raise ArchiveError("record gap")
+        if type(rid) is not int or rid != expected: raise ArchiveError("record gap")
         expected += 1
         parts = []
         for expected_chunk, (_,cid,text) in enumerate(group):
-            if cid != expected_chunk or not isinstance(text,str):
+            if type(cid) is not int or cid != expected_chunk or not isinstance(text,str) or not text:
                 raise ArchiveError("chunk gap")
             parts.append(text)
         raw = base64.b64decode("".join(parts),validate=True)
@@ -92,18 +101,36 @@ def read_records(db):
 
 
 def restore(db, dest):
+    """Restore atomically without committing the caller's unrelated writes."""
+    dest.execute("SAVEPOINT decoded_restore")
+    try:
+        _restore_records(db, dest)
+    except BaseException:
+        dest.execute("ROLLBACK TO decoded_restore")
+        dest.execute("RELEASE decoded_restore")
+        raise
+    dest.execute("RELEASE decoded_restore")
+
+
+def _restore_records(db, dest):
     current = None
     columns = None
     saw_header = False
     for rec in read_records(db):
+        if not isinstance(rec, list) or not rec:
+            raise ArchiveError("invalid record")
         if not saw_header:
             if rec != ["format", VERSION]: raise ArchiveError("invalid envelope")
             saw_header = True
         elif rec[0] == "table" and len(rec) == 3 and current is None:
             _,current,columns = rec
-            if not columns: raise ArchiveError("empty schema")
+            if (not isinstance(current, str) or not isinstance(columns, list)
+                    or not columns or not all(isinstance(c, str) for c in columns)):
+                raise ArchiveError("invalid schema")
             dest.execute(f"CREATE TABLE {quote(current)} ({', '.join(map(quote,columns))})")
         elif rec[0] == "row" and len(rec) == 2 and current is not None:
+            if not isinstance(rec[1], list):
+                raise ArchiveError("invalid row")
             values = [unpack(v) for v in rec[1]]
             if len(values) != len(columns): raise ArchiveError("column count mismatch")
             dest.execute(f"INSERT INTO {quote(current)} VALUES ({','.join('?' for _ in columns)})", values)
@@ -111,10 +138,13 @@ def restore(db, dest):
             current = None
         else: raise ArchiveError("invalid record order")
     if not saw_header or current is not None: raise ArchiveError("incomplete envelope")
-    dest.commit()
 
 
 def archive(source, target):
+    from qbsynth.fileio import check_qbw_path, open_sqlite_readonly
+    from qbsynth.qbw.writer import write_qbw
+    from qbsynth.qbw.reader import export_sqlite
+
     source, target = os.fspath(source), os.fspath(target)
     check_qbw_path(target,False,inputs=[source])
     with tempfile.TemporaryDirectory(prefix=".decoded-archive-",dir=Path(target).absolute().parent) as temp:

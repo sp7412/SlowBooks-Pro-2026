@@ -43,7 +43,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.out.read_bytes(),b'unchanged')
 
     def test_reader_failure(self):
-        with patch("decoded_archive.export_sqlite",side_effect=ValueError("failure")):
+        with patch("qbsynth.qbw.reader.export_sqlite",side_effect=ValueError("failure")):
             with self.assertRaises(ValueError): archive(self.src,self.out)
         self.assertFalse(self.out.exists())
 
