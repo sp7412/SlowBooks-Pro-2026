@@ -92,3 +92,18 @@ Supersedes earlier reliance on single-file layout constants. Three independent s
 - Clean incremental patch application and **484 local regression tests passed**: 351 generator tests including 8 new, 40 decoder tests including 12 new, 72 writer/system-catalog/preflight tests, 13 verified-export tests, 2 CLI tests and 6 independent verification-harness tests. One dependency deprecation warning in pytest. No private source restored; no company bytes or calibration committed.
 
 The independent `native_row_writer.py` primitives generate fresh typed rows, long-value chunks and regional map pages, but the format's complete engine bootstrap, physical index collation/ordering, native root catalog creation and remaining unknown metadata are not independently proven. The marker-free file is a **structural SA11 research candidate**; explicitly unknown provenance and unverified compatibility are reported, and the accounting preview is read-only/non-postable. The original authorized genuine-file replay result is retained as prior evidence; it was not rerun with the new code. Native engine Open/Verify Data/save/reopen, independent QuickBooks report reconciliation, independent fresh genuine QBW generation, and production SlowBooks ledger import/export remain open. QBB not implemented. Keep fork PR draft; no merge.
+
+## Fresh company writer and physical index validation
+
+The implementation in `1802eb14cf807eb6715b3b7bbb6100da614e1019` adds a source-free SA11 research writer. See [NATIVE_COMPANY_WRITER.md](NATIVE_COMPANY_WRITER.md) for the input contract, supported layouts, external dependencies and exact reproduction commands. This section supersedes the earlier status of the research index and catalog builders.
+
+| Synthetic snapshot | Data tables | Records | Cells | Pages | Indexes | Index pages | Regions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small | 30 | 11,245 | 121,536 | 249 | 37 | 72 | 1 |
+| Large | 30 | 298,190 | 3,253,212 | 4,283 | 37 | 854 | 2 |
+
+Both snapshots used 8 self-describing system catalogs and 29 opt-in data indexes plus 8 catalog indexes. The writer verified logical bytes, all 38 table map pairs, all 37 trees and the reopened row multisets. The standalone reader discovered five exact sector-seven rows per file without a supplied calibration file. Both snapshots had zero failed rows, incomplete long values or count discrepancies. Input hashes were unchanged. The large run matched 30 account, 312 customer and 122 vendor balances, plus the paid status of 19,933 invoices and 6,972 bills. The three earlier discovery profiles passed again as a separate check.
+
+**551 local tests passed** with the patched packages available. This includes 351 generator tests, 40 decoder tests, 158 combined research tests and 2 external bridge tests. The research tests include simulated Desktop SDK responses. A separate run without the external source packages produced missing-module errors. The repository contains patches for those packages. There is no claim of a self-contained checkout, full SlowBooks regression or live Desktop verification.
+
+**Open compatibility work** includes engine root linkage, checkpoint and log state, page integrity fields, additional catalogs and privileges, collation, remaining index flags and native interpretation of marker 21. Live engine checks, QuickBooks Desktop open, Verify Data, controlled edit, save, reopen and independent report reconciliation remain outstanding. See [QUICKBOOKS_VALIDATION.md](QUICKBOOKS_VALIDATION.md). The genuine company was not restored or used for these tests. Production ledger posting, UI export and QBB remain outside this research implementation. Keep the fork PR in draft.

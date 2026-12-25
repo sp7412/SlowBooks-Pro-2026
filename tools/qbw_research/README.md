@@ -4,6 +4,10 @@ Tracks upstream #1778 (closed not planned). This isolated CLI is not a SlowBooks
 
 Optional synthetic round-trip requires a separately obtained, trusted qbsynth installation: `python tools/qbw_research/qbw_research.py INPUT.qbw --synthetic-roundtrip NEW.qbw`. It validates staged accounting data and compares decoded tables before atomically publishing a new file. Existing outputs are refused. Run only on trusted synthetic fixtures in an isolated process; this is not a hardened hostile-file parser. No native QuickBooks support is claimed.
 
+## Fresh company writer
+
+Start with [NATIVE_COMPANY_WRITER.md](NATIVE_COMPANY_WRITER.md) for the current indexed research image builder, both dependency patch sequences, tests and limitations. See [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for the latest results and [QUICKBOOKS_VALIDATION.md](QUICKBOOKS_VALIDATION.md) for the independent Windows lab procedure. Older progress notes below describe earlier revisions.
+
 ## Generator reliability patch
 
 `patches/qbsynth-1.1.0.patch` applies to the separately supplied original `qbw_synth` source. From its root, run `git apply --check /path/to/qbsynth-1.1.0.patch` and then `git apply /path/to/qbsynth-1.1.0.patch`. Run `python -m pytest -q` (set `QBW_DECODER_DIR` for the optional legacy checks). The patch separates company creation, books start, transaction cutoff and file creation, adds optional v1 body SHA-256, streams encoded pages, preserves employee termination dates, and fixes output safety and large-list name collisions. Existing checksum-free v1 containers remain readable. This is deliberately not native QBW support.

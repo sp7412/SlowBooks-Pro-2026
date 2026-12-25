@@ -168,3 +168,7 @@ Marker-free fixture matrix, same 30-table generated SQLite source (11,245 record
 | 789 | 256 | 128 | 36 | -1 | LSB | 1 | 86 | 73 |
 
 All three discovered unique free-map models and exact phase/cutoff; table counts, normalized record multisets, SQLite integrity and accounting checks matched. The local C7 oracle was supplied separately (nonzero varied C7 for two profiles, zero C7 for one); no seed, map geometry or rotation profile was supplied to the reader. This is evidence of structural robustness on varied independent research data, not evidence of multiple genuine QuickBooks versions. The previously authorized genuine source was not reopened or restored.
+
+## Fresh physical company images
+
+The [current writer specification](NATIVE_COMPANY_WRITER.md#physical-layout-and-checks) describes page-zero fields, the eight generated catalogs, self-referential allocation, special maps, primary and secondary trees, long chunks and reader validation. Use [the latest test results](NATIVE_WRITER_STATUS.md#fresh-company-writer-and-physical-index-validation) to distinguish implemented research behavior from unverified engine semantics. The earlier calibration-assisted discovery matrix uses a separate writer.
