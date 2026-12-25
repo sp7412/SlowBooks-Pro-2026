@@ -2,7 +2,46 @@
 
 This branch is a fork-only research draft. It does not enable native QBW reads or writes in SlowBooks, modify an existing QBW, circumvent passwords, or post to the company ledger. A successful reconstruction of a decoded projection is not proof of native completeness.
 
-## Reproducible implementation (synthetic sources only)
+## Current logical verification record (format revision 0.3)
+
+The branch advanced beyond the eight-catalog writer at `a9f33393`. The nine-catalog writer at `2bb1df1f` adds ISYSFKEY, file-only tree verification and a fresh rebuild. Historical figures for those generations below describe earlier environments. Neither physical benchmark, its SHA-256, nor the earlier 551-test result was reproduced here. The two expected large digests are separate checks in [research_lab.py](research_lab.py).
+
+Python 3.12.14 on Linux, synthetic data only, with other tests running. These runs include creation of an in-memory SQLite source, logical planning, the independent logical checks and a second walk of the data rows by the [public reader](NATIVE_COMPANY_WRITER.md#public-logical-tests). The second walk uses supplied schema and page sets. Neither physical encoding, file discovery, standalone SQLite export, SQL Anywhere nor Desktop was exercised here. There is no output file size or physical discovery time to report.
+
+| Measurement | Services | Retail | Services |
+| --- | ---: | ---: | ---: |
+| Transactions | 1,000 | 200,000 | 1,000,000 |
+| Accounts and customers, each | 100 | 3,000 | 5,000 |
+| Data records | 3,200 | 606,000 | 3,010,000 |
+| Data cells | 14,400 | 2,812,000 | 14,020,000 |
+| Logical pages including header | 147 | 9,354 | 45,868 |
+| Regional maps | 1 | 3 | 12 |
+| Long values / pages | 2 / 48 | 69 / 345 | 343 / 1,029 |
+| Index pages / maximum depth | 48 / 2 | 4,788 / 3 | 23,337 / 3 |
+| Index entries | 13,529 | 2,606,329 | 13,010,329 |
+| Non-null foreign values checked | 5,750 | 1,150,000 | 5,750,000 |
+| Catalog passes | 2 | 2 | 2 |
+| Index construction, seconds | 0.83 | 127.62 | 556.25 |
+| Logical verification, seconds | 0.51 | 168.43 | 1,375.05 |
+| Public row walk, seconds | 0.13 | 27.95 | 115.89 |
+| Total including generation, seconds | 1.78 | 371.92 | 2,252.91 |
+| Peak resident memory, KiB | 19,512 | 536,280 | 2,504,040 |
+| Pages/s during planning and checks | 83.57 | 25.73 | 20.77 |
+| Data records/s during planning and checks | 1,819.21 | 1,666.72 | 1,363.18 |
+
+All three used 21 trees, four foreign keys, nine system catalogs and one mixed-direction index. The profile has five user tables, including an empty table. It cannot exercise the full 30-table accounting checks. Reproduce from this directory with the public scripts on PYTHONPATH.
+
+```sh
+python stress_company.py --public-reader --profile services --transactions 1000 --seed 77
+python stress_company.py --public-reader --transactions 200000 --parties 3000 --seed 7412 --free-pages 37 --chunk-size 2100
+python stress_company.py --public-reader --transactions 1000000 --parties 5000 --profile services --start 2001-12-21 --seed 129 --free-pages 128 --chunk-size 4000
+```
+
+The public CI subset passed 100 tests locally. Full research discovery on the bare checkout ran 188 cases, with 160 passing, 16 errors and 12 skips. Import errors named dbspace11, page11, qbsynth, rowpage11 and schema11. The original generator, decoder and bridge packages were unavailable. [SlowBooks integration](../../docs/qbw-preview.md) is restricted to administrator preview and disposable offline comparisons. All SDK and SQL Anywhere test responses were simulated.
+
+## Earlier implementation notes
+
+### Reproducible implementation (synthetic sources only)
 
 - `index_research.py`: explicit-entry index construction from scratch using the observed SA11-like 4,096-byte logical index page (entry area +48..4079; 3-byte flag/prefix/suffix header plus optional four-byte LE child pointer). It generates strict sorted leaf keys with row references, canonical common-prefix compression and separate internal upper-bound nodes. It independently parses and checks all reachable pages, no cycles/shared children or missing pages, owner/index identity, strict leaf ordering, exactly one key per referenced row, separator bounds, leaf depth and exact key coverage. Conservative signed/unsigned/date/timestamp key encoding; reject unknown numeric, floating-point, text/collation and binary key formats. The 4-byte domain 19 index component, internal sentinel, page kinds and flags are experimental interpretations. This is not a native allocator or catalog-root implementation. The original research's fences, compressed runs, duplicate flags, stale bytes, sibling links and separator rule exceptions remain unresolved.
 - `verify_index_fixture.py`: reads real **synthetic** row slots and catalogs, builds four independent indexes, compares decoded row values to the qbsynth reader, physically encodes/decodes the new index pages with synthetic parameters, verifies every page and samples lookups. It never appends them to or modifies a company file. 5,052 keys/20 index pages and 138,589 keys/389 pages on the small and large generated fixtures, respectively. Multi-level routing, malformed entries, cycles, duplicate row refs, missing keys and overflows are regression-tested.
