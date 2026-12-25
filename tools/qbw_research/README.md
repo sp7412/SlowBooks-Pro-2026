@@ -101,3 +101,23 @@ PYTHONPATH=/path/to/patched/qbw_tools/decoder python tools/qbw_research/native_r
 The source and destination must be separate; the destination must not exist. The writer checks all supported SQL values and long payloads and publishes only a byte-identical reconstruction, using the original native layout, catalogs, index bytes, unknown metadata and compressed representations. It will not generate a standalone new QBW or attempt changed record/index updates. Use the separately labeled `decoded_archive.py` for lossless qbsynth synthetic-envelope round trips. Neither is a verified QuickBooks Desktop export.
 
 See [QBW_FORMAT.md](QBW_FORMAT.md) for detailed binary format and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for verified aggregate results and remaining interoperability/UI gates.
+
+
+## Discovery-first reader and source-free writer follow-up
+
+After the previous five decoder patches apply `patches/qbw-native-decoder-discovery.patch`; after the original `qbsynth-1.1.0.patch` apply `patches/qbsynth-native-discovery-writer.patch`. From the respective source roots use `git apply --check` before `git apply`. The previous generator profile and v1 reader are unchanged.
+
+The new **research-only** source-free writer generates new page layouts from supported SQLite rows, not an original native template. The file's binary header contains a native-shaped superblock and ordinary SA11 fingerprint, **no synthetic marker, seed, generator JSON, or generator checksum**; provenance and the reference hash are recorded externally. It is still not a verified QuickBooks Desktop file. A raw reader cannot authenticate the producing application from a header, and the new decoder classifies a structurally plausible input only as an SA11 candidate. `--research-fixture` records out-of-band provenance without changing discovery.
+
+Example (known synthetic SQLite source only, paths to separately patched packages):
+
+```sh
+PYTHONPATH=/path/to/qbw_synth python -m qbsynth.qbw.discovery_writer input.sqlite research.qbw --seed 123 --metadata research.json --calibration research.c7.json
+python /path/to/qbw_tools/decoder/qbw2012.py research.qbw decoded.sqlite --c7 research.c7.json
+PYTHONPATH=/path/to/qbw_synth python tools/qbw_research/verify_discovery.py input.sqlite decoded.sqlite --fixture research.qbw --manifest research.json
+PYTHONPATH=/path/to/qbw_synth:/path/to/qbw_tools/decoder python tools/qbw_research/verify_discovery_matrix.py input.sqlite
+```
+
+The C7 file is a known synthetic correction oracle (not the seed or page-layout parameters). The calibration-free native reader still learns correction rows when adequate evidence exists and refuses unresolved calibration. The verification harness checks external provenance, complete normalized record multisets (including duplicates), column inventory, report coverage, source protection and accounting diagnostics. Unknown engine provenance is not a production import authorization.
+
+The new `native_row_writer.py` adds independent native-style typed row, long-value chain and regional allocation/row-page construction primitives; `native_dataset.py` resolves catalog owners and allocation geometry, used by the audit, preflight and unchanged-source replay. See the format/status docs for the verification matrix. Do not feed research-generated files into real books; native engine metadata, independently generated complete physical indexes, QuickBooks Open/Verify Data and actual SlowBooks posting/export integration remain outstanding. No merge.
