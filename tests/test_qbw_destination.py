@@ -174,3 +174,45 @@ def test_postgres_source(postgres_lab, review):
         plan = _fixture(db, {a.account_number: a for a in db.query(Account)})
     with Session() as db:
         _check_source(db, plan)
+
+
+def _compare_stage(db, plan, path):
+    """Exercise the durable stage against the same real report-import entry."""
+    from copy import deepcopy
+    from migration_stage import create, review_destination, rollback, review
+
+    exact = deepcopy(plan)
+    exact.update(
+        posting_lines=6,
+        application_links_requiring_mapping=0,
+        unmapped_tables={"abmc_transaction_link": 0},
+    )
+    for i, journal in enumerate(exact["journals"]):
+        journal["lines"] = deepcopy(journal["lines"])
+        for j, line in enumerate(journal["lines"]):
+            line["source_target_id"] = i * 3 + j
+    before = db.query(Transaction).count()
+    initial = create(path, exact, "a" * 64, {901: -2464, 902: 2464})
+    assert initial["possible_duplicate_journals"] == 1
+    checked = review_destination(path, db, KINDS)
+    assert checked["destination"]["possible_duplicates"] == 1
+    assert checked["destination"]["closed_period_journals"] == 2
+    assert checked["destination"]["journals_compared"] == 2
+    assert checked["postable"] is False
+    assert review(path) == initial
+    rollback(path)
+    assert review(path)["state"] == "discarded"
+    assert db.query(Transaction).count() == before
+    assert not db.new and not db.dirty and not db.deleted
+
+
+def test_durable_sqlite_review(db_session, staged, review, tmp_path):
+    _compare_stage(db_session, staged, tmp_path / "review.stage")
+
+
+def test_durable_postgres_review(postgres_lab, review, tmp_path):
+    _, Session, _ = postgres_lab
+    with Session() as db:
+        plan = _fixture(db, {a.account_number: a for a in db.query(Account)})
+    with Session() as db:
+        _compare_stage(db, plan, tmp_path / "review.stage")
