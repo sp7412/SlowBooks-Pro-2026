@@ -272,7 +272,7 @@
 +        yield i, row, trusted
 --- /dev/null
 +++ b/decoder/dbspace11.py
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,127 @@
 +"""SA11 database-wide free-page bitmap, observed layout (read-only).
 +
 +Page zero is not unrotated. The observed type-9/marker-2 regional map
@@ -354,9 +354,55 @@
 +                free.add(page)
 +                value &= value-1
 +    return FreeMap(n, regions, frozenset(free))
++
++
++def regional_planes(data, allocation=None):
++    """Read the first seven 508-byte planes without sector-seven calibration.
++
++    Only plane zero is interpreted as allocation. Planes 1..4 are nested
++    free-space categories; other bit planes are returned as raw membership,
++    not used to infer whether a record exists.
++    """
++    allocation = free_map(data) if allocation is None else allocation
++    planes = [set() for _ in range(7)]
++    for pn in allocation.map_pages:
++        h = head_sectors(data, pn)
++        for k in range(7):
++            bits = h[20+k*BITMAP_BYTES:20+(k+1)*BITMAP_BYTES]
++            for i, value in enumerate(bits):
++                while value:
++                    bit=(value&-value).bit_length()-1
++                    planes[k].add(pn+i*8+bit)
++                    value &= value-1
++    return tuple(frozenset(p) for p in planes)
++
++
++def last_plane_zero_candidates(data, allocation, c7):
++    """Count regions with a uniquely all-zero eighth-plane candidate.
++
++    This is an observation, not a general sector-seven map decoder. The
++    eighth plane crosses the sector-seven correction and header stash;
++    never assume zero when a unique zero candidate is not evidenced.
++    """
++    import rowpage11 as rp
++    unique=0
++    for pn in allocation.map_pages:
++        h=head_sectors(data,pn)
++        raw=data[pn*PAGE:(pn+1)*PAGE]
++        r0=find_r0(raw[:512],pn)
++        r7=rp.sector7_rotation(r0,0 if pn&1 else 1)
++        if r7 not in c7 or (496-r7)%512>480:
++            continue
++        count=0
++        for _,sector in rp._sector7_candidates(raw,r7,c7[r7]):
++            logical=h+sector+h[18:20]+h[6:16]
++            if not any(logical[20+7*BITMAP_BYTES:20+8*BITMAP_BYTES]):
++                count+=1
++        unique+=count==1
++    return unique
 --- /dev/null
 +++ b/tests/test_bootstrap_allocation.py
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,88 @@
 +import unittest, struct
 +from unittest.mock import patch
 +from types import SimpleNamespace
@@ -393,6 +439,15 @@
 +            with self.assertRaises(dbspace11.MapError):dbspace11.free_map(data)
 +            data[4065*4096+20]=1 # self free
 +            with self.assertRaises(dbspace11.MapError):dbspace11.free_map(data)
++    def test_regional_planes(self):
++        data=sample(3)
++        data[4096+20+508]=4 # plane 1, physical page 3 (outside sample)
++        data[4096+20+2*508]=2 # plane 2, page 2
++        with patch.object(dbspace11,"head_sectors",side_effect=lambda d,p,s=7:d[p*4096:p*4096+s*512]):
++            planes=dbspace11.regional_planes(data)
++            self.assertEqual(planes[1],{3})
++            self.assertEqual(planes[2],{2})
++            self.assertEqual(planes[0],set())
 +    def test_unknown_superblock(self):
 +        with self.assertRaises(dbspace11.MapError):dbspace11.free_map(bytes(4096))
 +    def test_forward_target_and_unrelated_chunk(self):
@@ -418,6 +473,18 @@
 +        self.assertEqual(schema11.walk(raw,fields)["binary"],schema11.LongRef(b"",20,7,0,1))
 +        self.assertEqual(schema11.walk(raw,fields)["suffix"],42)
 +        self.assertIsNone(schema11.walk(row(b"\x80"+struct.pack("<BIIHH",0,129,7,0,1)+struct.pack("<I",42)),fields))
++    def test_bootstrap_marker_guard(self):
++        data=bytearray(3*4096)
++        for pn in (1,2):
++            off=pn*4096
++            data[off:off+4]=struct.pack("<I",pn);data[off+16]=4 if pn==1 else 5
++            data[off+22:off+24]=struct.pack("<H",1);data[off+24:off+28]=struct.pack("<I",1)
++            data[off+28:off+30]=struct.pack("<H",4060)
++            data[off+6:off+16]=bytes(10)
++            data[off+12:off+16]=row(b"x")
++            data[off+0xff2]=1
++        with patch.object(page11,"sector_rotation",return_value=0),patch.object(page11,"logical_page",side_effect=lambda raw,pn,c7=None:(raw,True)):
++            self.assertEqual([p.pn for p in page11.iter_pages(data)], [1])
 +    def test_domain31_definition(self):
 +        raw=bytearray(44);raw[14:16]=b"\x01Y";struct.pack_into("<IIH",raw,4,1,15,31);struct.pack_into("<I",raw,16,32767)
 +        raw[38:44]=b"\x05pages"
