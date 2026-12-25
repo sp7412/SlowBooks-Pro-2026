@@ -1,0 +1,987 @@
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -1,3 +1,19 @@
++# 2026-12-24: generator reliability patch
++
++- Quote SQLite file URIs consistently; correctly open filenames containing ?, # and %.
++- Preflight both generate outputs and publish no-overwrite outputs atomically.
++- Reject malformed synthetic headers and invalid catalog ownership/duplicate table IDs.
++- Keep the version-1 format and existing row/page layouts, adding optional body SHA-256
++  integrity metadata to newly generated containers. Older v1 files still read.
++- Stream encoded SQLite rows and pages inside a read snapshot, reducing memory usage.
++- Prevent fallback customer/vendor name collisions in larger synthetic companies.
++- Check values, not only row counts, against the optional legacy decoder.
++- Distinguish company creation, books start, transaction cutoff and file creation.
++  Validate older synthetic fixtures whose master records were created before books start;
++  enforce declared transaction cutoffs. Add CLI and Python options.
++- Recognize the optional employee termination_date column in existing synthetic exports.
++- Added 19 regression cases. No native QuickBooks compatibility is claimed.
++
+ # Changes to the qbsynth baseline
+ 
+ Baseline: `/workspace/uploads/t42/qbw_synth/`, copied to `/workspace/qbsynth_baseline/`. The uploaded original was not modified.
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@
+ 
+ ## Use
+ 
+-    python -m qbsynth generate --start 2020-01-01 --created 2026-12-14 --out books.sqlite [--profile p.json] [--seed N] [--force]
++    python -m qbsynth generate --start 2020-01-01 --created 2026-12-14 --out books.sqlite [--profile p.json] [--seed N] [--company-created YYYY-MM-DD] [--data-end YYYY-MM-DD] [--force]
+     python -m qbsynth check    books.sqlite          # alias: validate. Exit 0 consistent, 1 problems, 2 unreadable
+     python -m qbsynth generate ... --qbw books.qbw     # also write a synthetic .qbw container
+     python -m qbsynth to-qbw   books.sqlite --out books.qbw [--key-seed N] [--force]
+@@ -21,8 +21,12 @@
+     from qbsynth import synthesize, Profile
+     report = synthesize("2020-01-01", "2026-12-14", "books.sqlite")   # Report; report.ok
+ 
+-* `start`: first day of the books. `created`: the day the file was made; nothing is dated after it,
+-  and invoices or bills that would be paid later simply stay open.
++* `start`: first transaction day. `created`: file creation date. Optional `company_created`
++  (CLI `--company-created`) can predate the books; optional `data_end` (CLI `--data-end`) sets
++  the last transaction day. Defaults preserve the original two-date behavior. The dates must be
++  ordered company creation, books start, transaction cutoff, file creation. Invoices or bills
++  that would be paid after the transaction cutoff stay open. The validator accepts earlier master
++  creation timestamps only when supported by explicit company-creation metadata.
+ * Same inputs (and seed) give the same file, byte for byte. The default seed comes from the two dates.
+ 
+ ## What is generated
+@@ -40,13 +44,13 @@
+ the written file alone: every transaction balances; account, customer and vendor balances equal their entries;
+ paid flags agree with the applications; payments are applied once and in full; open AR items add up to each
+ customer's balance; debits equal credits and assets = liabilities + equity + net income; ids are unique;
+-all references resolve; every date and created-timestamp is inside [start, created]; the bank is never overdrawn;
++all references resolve; transaction dates and timestamps obey the declared lifecycle; the bank is never overdrawn;
+ `_export_report` counts are right.
+ 
+ ## Tests
+ 
+     pip install pytest
+-    python -m pytest -q                                   # 322 tests
++    python -m pytest -q                                   # optional legacy checks skipped unless enabled
+     QBW_DECODER_DIR=/path/to/qbw_tools/decoder python -m pytest -q   # runs the OLD check11.py / reports11.py on the output
+ 
+ ## The `.qbw` container (`qbsynth/qbw/`)
+@@ -60,13 +64,21 @@
+ 
+ Verified by: round trips (`iterdump` of the SQLite equals the one read back, many date windows), the original decoder's
+ own routines (`fill11.find_k`/`find_steps` recover the keys, `export11` decodes every table, `check11` passes; env-gated),
+-and tampering tests. Writing refuses non-`.qbw` names and never replaces a `.qbw` that qbsynth did not write.
++and tampering tests. The legacy test compares every decoded row value, normalizing only midnight
++timestamps for DATE columns and redundant decimal zeroes. New containers include a SHA-256 digest of
++all stored body pages in page 0. The digest is checked when present; earlier v1 containers without it
++remain readable. This detects accidental corruption, not deliberate tampering or authenticity.
++The writer streams encoded rows and pages under a read-only SQLite transaction, rather than accumulating
++the entire encoded file in memory. Writing refuses non-`.qbw` names and never replaces a `.qbw` that qbsynth did not write.
+ 
+ ## Output safety
+ 
+ `generate` and `condense` never write to a QuickBooks file name, never replace a file without `--force`, never replace an
+ input, never replace a SQLite database with a profile, and build the output under a temporary name in the same folder
+-before moving it into place.
++before moving it into place. Without `--force`, publication also refuses an output that appeared while
++the file was being generated. The combined `generate --qbw` command checks both output paths before
++generating; the two outputs are not a single filesystem transaction. SQLite input filenames containing
++spaces, URI punctuation or percent signs are interpreted literally.
+ 
+ ## Limits (read this)
+ 
+@@ -74,7 +86,7 @@
+   the real key values are unknown, so keys come from a seed in page 0; there are no index pages, free-space maps or
+   SYSTABLE rows; it has not been opened in QuickBooks and probably will not open there. The old decoder reads it only if
+   given the sector-7 table (`Params.c7_table()`), which cannot be learned from a synthetic file. All columns are nullable,
+-  no out-of-row long values, text must fit cp1252. There are no checksums, so a flipped byte may read back as another valid value.
++  no out-of-row long values, text must fit cp1252. Old checksum-free fixtures may still contain undetected corruption.
+   SQLite output still refuses `.qbw`/`.qbb`/... names.
+ * Nothing here has been opened in QuickBooks. Column coverage is a subset of the real tables.
+ * Semantics inferred from the old code (link rows in both directions, agency liabilities counted for the agency
+@@ -84,5 +96,5 @@
+   real decoder export has different invoice/bill tables, so those fields stay at defaults. Counts and averages are real
+   figures, so a profile is name-free but not anonymous. Growth is folded into the averages (profile growth = 0).
+ * Paydays are Fridays: `pay_period_days` must be 7, 14, 21 or 28. Years after 9990 are rejected.
+-* Generated names are fine for test data but not unique forever: above about 2,000 parties they fall back to "Name N",
+-  and job names ("Job 1") repeat across customers.
++* Generated parties fall back to distinct "Name N" labels when the normal name pool is exhausted.
++  Job names ("Job 1") still repeat across customers, as intended.
+--- a/qbsynth/__init__.py
++++ b/qbsynth/__init__.py
+@@ -12,9 +12,9 @@
+            "write_sqlite"]
+ 
+ 
+-def synthesize(start, created, out, profile=None, seed=None, overwrite=False):
++def synthesize(start, created, out, profile=None, seed=None, overwrite=False, *, company_created=None, data_end=None):
+     """One call: generate a company for [start, created], write it to `out`
+     (SQLite) and return the validation Report of the written file."""
+-    company = generate_company(start, created, profile, seed)
++    company = generate_company(start, created, profile, seed, company_created=company_created, data_end=data_end)
+     write_sqlite(company, out, overwrite=overwrite)
+     return validate(out)
+--- a/qbsynth/cli.py
++++ b/qbsynth/cli.py
+@@ -8,7 +8,7 @@
+ 
+ from .generate import generate_company
+ from .profile import Profile, condense
+-from .fileio import OutputPathError
++from .fileio import OutputPathError, check_output_path, check_qbw_path
+ from .qbw import export_sqlite, write_qbw
+ from .store import write_sqlite
+ from .validate import validate
+@@ -20,7 +20,9 @@
+ 
+     g = sub.add_parser("generate", help="create a synthetic company as an SQLite file")
+     g.add_argument("--start", required=True, help="first day of the books, YYYY-MM-DD")
+-    g.add_argument("--created", required=True, help="day the file was created, YYYY-MM-DD (last possible transaction day)")
++    g.add_argument("--created", required=True, help="day the file was created, YYYY-MM-DD")
++    g.add_argument("--company-created", help="day the company was created (defaults to --start)")
++    g.add_argument("--data-end", help="last possible transaction day (defaults to --created)")
+     g.add_argument("--out", required=True, help="output SQLite path, e.g. books.sqlite")
+     g.add_argument("--profile", help="profile JSON from `condense` (default: built-in small business)")
+     g.add_argument("--seed", type=int, help="random seed (default: derived from the two dates)")
+@@ -54,8 +56,12 @@
+     args = build_parser().parse_args(argv)
+     try:
+         if args.cmd == "generate":
++            check_output_path(args.out, args.force, inputs=[args.profile] if args.profile else [])
++            if args.qbw:
++                check_qbw_path(args.qbw, args.force, inputs=[args.out] + ([args.profile] if args.profile else []))
+             profile = Profile.load(args.profile) if args.profile else None
+-            company = generate_company(args.start, args.created, profile, args.seed)
++            company = generate_company(args.start, args.created, profile, args.seed,
++                                       company_created=args.company_created, data_end=args.data_end)
+             counts = write_sqlite(company, args.out, overwrite=args.force)
+             print(f"wrote {args.out}: {len(company.txns)} transactions, {sum(counts.values())} rows")
+             report = validate(args.out)
+--- a/qbsynth/fileio.py
++++ b/qbsynth/fileio.py
+@@ -8,6 +8,8 @@
+ 
+ import contextlib
+ import os
++from pathlib import Path
++import sqlite3
+ import tempfile
+ 
+ SQLITE_HEADER = b"SQLite format 3\x00"
+@@ -44,8 +46,14 @@
+             raise OutputPathError(f"{path} already exists; pass overwrite=True (--force) to replace it")
+ 
+ 
++def open_sqlite_readonly(path):
++    """Quote literal filesystem names before adding SQLite URI parameters."""
++    uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro"
++    return sqlite3.connect(uri, uri=True)
++
++
+ @contextlib.contextmanager
+-def atomic_target(path: str):
++def atomic_target(path: str, *, overwrite: bool = False):
+     """Yield a temporary path next to `path`; move it into place on success,
+     delete it on any failure."""
+     directory = os.path.dirname(os.path.abspath(path))
+@@ -63,7 +71,13 @@
+             umask = os.umask(0)
+             os.umask(umask)
+             os.chmod(tmp, 0o666 & ~umask)  # mkstemp makes the file private; give it the usual permissions
+-        os.replace(tmp, path)
++        if overwrite and old_mode is not None:
++            os.replace(tmp, path)
++        else:
++            # Unlike replace(), link() fails atomically if a file arrived
++            # after the initial existence check (including a dangling symlink).
++            os.link(tmp, path)
++            os.unlink(tmp)
+     except BaseException:
+         with contextlib.suppress(FileNotFoundError):
+             os.remove(tmp)
+--- a/qbsynth/generate.py
++++ b/qbsynth/generate.py
+@@ -1,9 +1,9 @@
+ """Synthesize a company: metadata and a self-consistent set of transactions.
+ 
+-generate_company(start, created, profile, seed) is deterministic: the same
++generate_company(start, created, profile, seed, ...) is deterministic: the same
+ arguments always give the same company. Everything happens inside the window
+ 
+-    start <= every transaction date <= created
++    start <= every transaction date <= data_end <= created
+ 
+ and nothing in the file is stamped later than the creation date.
+ 
+@@ -80,17 +80,23 @@
+     return int.from_bytes(h[:8], "big")
+ 
+ 
+-def generate_company(start, created, profile: Profile | None = None, seed: int | None = None) -> m.Company:
+-    """start: first day of the books. created: the day the file was created
+-    (no transaction is dated after it). Both are dates or YYYY-MM-DD strings."""
++def generate_company(start, created, profile: Profile | None = None, seed: int | None = None,
++                     *, company_created=None, data_end=None) -> m.Company:
++    """Generate books within [start, data_end]; file creation is at created.
++    Company creation defaults to start, and data_end defaults to created.
++    All four dates accept YYYY-MM-DD strings or dates."""
+     start, created = as_date(start, "start"), as_date(created, "created")
+     if created < start:
+         raise ValueError(f"created ({created}) is before start ({start})")
+     if created.year > MAX_YEAR:
+         raise ValueError(f"years after {MAX_YEAR} are not supported (created={created})")
++    company_created = start if company_created is None else as_date(company_created, "company_created")
++    data_end = created if data_end is None else as_date(data_end, "data_end")
++    if not company_created <= start <= data_end <= created:
++        raise ValueError("expected company_created <= start <= data_end <= created")
+     profile = profile or Profile()
+     seed = default_seed(start, created) if seed is None else int(seed)
+-    return _Generator(start, created, profile, seed).run()
++    return _Generator(start, data_end, profile, seed, company_created, created).run()
+ 
+ 
+ def _bday(d: dt.date) -> dt.date:
+@@ -115,8 +121,9 @@
+ 
+ 
+ class _Generator:
+-    def __init__(self, start, created, profile, seed):
+-        self.start, self.created, self.p, self.seed = start, created, profile, seed
++    def __init__(self, start, data_end, profile, seed, company_created, file_created):
++        self.start, self.data_end, self.p, self.seed = start, data_end, profile, seed
++        self.company_created, self.file_created = company_created, file_created
+         self.rng = random.Random(seed)
+         self.txns: list[m.Txn] = []
+         self.apps: list[m.Application] = []
+@@ -146,8 +153,14 @@
+     def _names(self, n, taken=()):
+         combos = [f"{a} {b} {s}" for a in ADJECTIVES for b in NOUNS for s in SUFFIXES]
+         self.rng.shuffle(combos)
+-        combos = [c for c in combos if c not in taken][:n]
+-        combos += [f"Name {i}" for i in range(len(combos), n)]
++        reserved = set(taken)
++        combos = [c for c in combos if c not in reserved][:n]
++        i = len(combos)
++        while len(combos) < n:
++            name = f"Name {i}"
++            if name not in reserved:
++                combos.append(name)
++            i += 1
+         return combos
+ 
+     # ---- master data --------------------------------------------------------
+@@ -220,7 +233,7 @@
+                 if len(used) >= len(FIRST) * len(LAST):
+                     nm = f"{nm} {i}"
+                     break
+-            self.employees.append(m.Employee(i + 1, nm, self.start))
++            self.employees.append(m.Employee(i + 1, nm, self.company_created))
+         self.gross = {e.employee_id: max(10_000, self._amount(p.avg_gross_pay_cents)) for e in self.employees}
+ 
+         self.items = [
+@@ -242,9 +255,9 @@
+     # ---- one month of activity ----------------------------------------------
+     def _windows(self):
+         first = dt.date(self.start.year, self.start.month, 1)
+-        while first <= self.created:
++        while first <= self.data_end:
+             last = _month_end(first)
+-            lo, hi = max(self.start, first), min(self.created, last)
++            lo, hi = max(self.start, first), min(self.data_end, last)
+             full = [d for d in _days(first, last) if d.weekday() < 5]
+             bd = [d for d in _days(lo, hi) if d.weekday() < 5]
+             yield first, last, bd, full
+@@ -301,7 +314,7 @@
+             parts = [(total, delay)]
+         for amt, days in parts:
+             pdate = _bday(inv.date + dt.timedelta(days=days))
+-            if pdate > self.created:
++            if pdate > self.data_end:
+                 break
+             pay_ar = m.Line(A_AR, amt, customer_id=cust)
+             pay = self._add("received_payment", pdate,
+@@ -325,7 +338,7 @@
+                          due=date + dt.timedelta(days=BUSINESS_TERMS_DAYS))
+         pdate = _bday(max(date + dt.timedelta(days=1),
+                           bill.due + dt.timedelta(days=int(rng.gauss(0, 5)))))
+-        if pdate <= self.created:
++        if pdate <= self.data_end:
+             pay_ap = m.Line(A_AP, -total, vendor_id=vend)
+             pay = self._add("bill_check", pdate, [pay_ap, m.Line(A_CHECKING, total, vendor_id=vend)])
+             self.apps.append(m.Application("AP", bill, ap, pay, pay_ap, total))
+@@ -369,9 +382,9 @@
+         while d.weekday() != 4:  # first Friday on or after the first period's end
+             d += dt.timedelta(days=1)
+         step = dt.timedelta(days=p.pay_period_days)
+-        while d <= self.created:
++        while d <= self.data_end:
+             pay_date = _bday(d)
+-            if pay_date > self.created:
++            if pay_date > self.data_end:
+                 break
+             for e in self.employees:
+                 gross = int(self.gross[e.employee_id] * self._growth(pay_date)) // 100 * 100
+@@ -397,7 +410,7 @@
+             for (y, mo), amt in sorted(table.items()):
+                 ny, nm = (y + (mo == 12), mo % 12 + 1)
+                 d = _bday(dt.date(ny, nm, day))
+-                if amt <= 0 or d > self.created:
++                if amt <= 0 or d > self.data_end:
+                     continue
+                 self._add("liability_payment", d, [
+                     m.Line(account, -amt, vendor_id=agency, item_id=item, memo="Remittance"),
+@@ -409,7 +422,7 @@
+         while d.weekday() != 4:
+             d += dt.timedelta(days=1)
+         waiting: list[m.Txn] = []
+-        while d <= self.created:
++        while d <= self.data_end:
+             while i < len(pending) and pending[i].date <= d:
+                 waiting.append(pending[i])
+                 i += 1
+@@ -466,15 +479,19 @@
+                 elif ln.account_id == A_OWNER_EQUITY:
+                     ln.amount += need
+ 
+-        created_at = dt.datetime.combine(self.created, dt.time(23, 0))
++        created_at = dt.datetime.combine(self.file_created, dt.time(23, 0))
++        company_created_at = dt.datetime.combine(self.company_created, dt.time(6, 0))
+         meta = {
+             "generator": "qbsynth", "generator_version": m.GENERATOR_VERSION, "schema_version": str(m.SCHEMA_VERSION),
+             "company_name": self.company_name, "books_start_date": self.start.isoformat(),
+-            "file_created_date": self.created.isoformat(), "file_created_tms": m.ts_text(created_at),
++            "file_created_date": self.file_created.isoformat(), "file_created_tms": m.ts_text(created_at),
++            "company_created_date": self.company_created.isoformat(),
++            "company_created_tms": m.ts_text(company_created_at),
++            "data_end_date": self.data_end.isoformat(),
+             "fiscal_year_start_month": "1", "currency": "USD", "seed": str(self.seed),
+             "profile_json": self.p.to_json(),
+         }
+-        return m.Company(self.start, self.created, created_at, meta, self.accounts, self.customers,
++        return m.Company(self.start, self.file_created, created_at, meta, self.accounts, self.customers,
+                          self.vendors, self.employees, self.items, self.txns, self.apps)
+ 
+     def run(self) -> m.Company:
+--- a/qbsynth/model.py
++++ b/qbsynth/model.py
+@@ -15,7 +15,7 @@
+ from dataclasses import dataclass, field
+ 
+ SCHEMA_VERSION = 1
+-GENERATOR_VERSION = "1.0.0"
++GENERATOR_VERSION = "1.1.0"
+ 
+ # abmc_account_user.type codes
+ BANK, AR, OTHER_CURRENT_ASSET, FIXED_ASSET, OTHER_ASSET = 0, 1, 2, 3, 4
+--- a/qbsynth/profile.py
++++ b/qbsynth/profile.py
+@@ -22,7 +22,7 @@
+ import statistics
+ from dataclasses import dataclass, field
+ 
+-from .fileio import atomic_target, check_output_path
++from .fileio import atomic_target, check_output_path, open_sqlite_readonly
+ from .model import AP, AR, BANK, EXPENSE, SCHEMA_VERSION, parse_cents
+ 
+ _WAGE_ACCOUNT_RE = re.compile(r"(?:\d+\s+)?Payroll Expenses", re.IGNORECASE)
+@@ -114,7 +114,7 @@
+         """Write the profile as JSON. Refuses QuickBooks and SQLite files, an existing
+         file unless overwrite is set, and any of `inputs`."""
+         check_output_path(path, overwrite, kind="text", inputs=inputs)
+-        with atomic_target(path) as tmp:
++        with atomic_target(path, overwrite=overwrite) as tmp:
+             with open(tmp, "w", encoding="utf-8") as f:
+                 f.write(self.to_json() + "\n")
+ 
+@@ -182,7 +182,7 @@
+     Only aggregates are read. Fields that could not be derived keep their defaults and
+     are missing from Profile.measured. The company name is not copied unless
+     keep_company_name is set."""
+-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
++    db = open_sqlite_readonly(path)
+     try:
+         p: dict = {}
+         if _has(db, "abmc_customer_user"):
+--- a/qbsynth/qbw/container.py
++++ b/qbsynth/qbw/container.py
+@@ -33,13 +33,19 @@
+ NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+ 
+ 
+-def build_page0(key_seed: int, n_pages: int) -> bytes:
++def build_page0(key_seed: int, n_pages: int, body_sha256: str | None = None) -> bytes:
+     page = bytearray(PAGE)
+     page[FINGERPRINT_AT:FINGERPRINT_AT + len(FINGERPRINT)] = FINGERPRINT
+-    info = json.dumps({"format": FORMAT, "version": 1, "key_seed": key_seed, "pages": n_pages,
+-                       "note": "SYNTHETIC test container written by qbsynth. Not written by QuickBooks and "
+-                               "not expected to open in QuickBooks."}).encode()
+-    page[INFO_AT:INFO_AT + len(info)] = info
++    info = {"format": FORMAT, "version": 1, "key_seed": key_seed, "pages": n_pages,
++            "note": "SYNTHETIC test container written by qbsynth. Not written by QuickBooks and "
++                    "not expected to open in QuickBooks."}
++    if body_sha256 is not None:
++        info["body_sha256"] = body_sha256
++    block = json.dumps(info).encode()
++    if len(block) >= 1024:
++        raise QbwFormatError("synthetic header exceeds its reserved area")
++    page[INFO_AT:INFO_AT + len(block)] = block
++    read_page0(page)
+     return bytes(page)
+ 
+ 
+@@ -51,8 +57,14 @@
+         info = json.loads(block)
+     except ValueError:
+         raise QbwFormatError("page 0 has no qbsynth block: this is not a file written by qbsynth") from None
+-    if info.get("format") != FORMAT or info.get("version") != 1 or not isinstance(info.get("key_seed"), int):
++    if (not isinstance(info, dict) or info.get("format") != FORMAT
++            or type(info.get("version")) is not int or info["version"] != 1
++            or type(info.get("key_seed")) is not int
++            or type(info.get("pages")) is not int or info["pages"] < 1):
+         raise QbwFormatError("page 0 block is not a qbsynth-qbw version 1 header")
++    if "body_sha256" in info and (not isinstance(info["body_sha256"], str)
++                                 or not re.fullmatch(r"[0-9a-f]{64}", info["body_sha256"])):
++        raise QbwFormatError("page 0 has an invalid body checksum")
+     return info
+ 
+ 
+@@ -69,18 +81,22 @@
+ 
+ def pack_rows(rows: list[bytes]) -> list[list[bytes]]:
+     """Split rows into page-sized groups, in order."""
+-    pages, cur, used = [], [], 0
++    return list(iter_row_pages(rows))
++
++
++def iter_row_pages(rows):
++    """Yield page-sized groups without retaining the complete input table."""
++    cur, used = [], 0
+     for r in rows:
+         if len(r) > MAX_ROW:
+             raise QbwFormatError(f"a row of {len(r)} bytes does not fit in a page")
+         if cur and 28 + 2 * (len(cur) + 1) + used + len(r) > ROW_END:
+-            pages.append(cur)
++            yield cur
+             cur, used = [], 0
+         cur.append(r)
+         used += len(r)
+     if cur:
+-        pages.append(cur)
+-    return pages
++        yield cur
+ 
+ 
+ def build_logical(pn: int, owner: int, rows: list[bytes]) -> bytes:
+--- a/qbsynth/qbw/layers.py
++++ b/qbsynth/qbw/layers.py
+@@ -84,7 +84,11 @@
+     """Where the page number sits in the (fill-removed) sector 0, as the decoder finds it."""
+     key = pn.to_bytes(4, "little")
+     ring = sec0 + sec0[:3]
+-    hits = [i for i in range(SECTOR) if ring[i:i + 4] == key]
++    hits = []
++    hit = ring.find(key)
++    while 0 <= hit < SECTOR:
++        hits.append(hit)
++        hit = ring.find(key, hit + 1)
+     if len(hits) > 1:
+         hits = [h for h in hits if sec0[(h + 16) % SECTOR] == 4]
+     return hits[0] if len(hits) == 1 else None
+--- a/qbsynth/qbw/reader.py
++++ b/qbsynth/qbw/reader.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import collections
++import hashlib
+ import os
+ import sqlite3
+ from dataclasses import dataclass, field
+@@ -26,23 +27,38 @@
+     writer produces (bad size, undecodable page, rows that do not chain, rows that do not parse)."""
+     if not os.path.isfile(path):
+         raise FileNotFoundError(path)
+-    data = open(path, "rb").read()
+-    if len(data) < PAGE or len(data) % PAGE:
+-        raise QbwFormatError("file size is not a whole number of 4096-byte pages")
+-    info = c.read_page0(data[:PAGE])
+-    n_pages = len(data) // PAGE
+-    if info.get("pages") != n_pages:
+-        raise QbwFormatError(f"page 0 says {info.get('pages')} pages but the file has {n_pages}")
+-    params = Params(info["key_seed"])
+     by_owner: dict[int, list[bytes]] = collections.defaultdict(list)
+-    for pn in range(1, n_pages):
+-        owner, rows = c.parse_logical(decode_page(data[pn * PAGE:(pn + 1) * PAGE], pn, params), pn)
+-        by_owner[owner].extend(rows)
++    with open(path, "rb") as f:
++        size = os.fstat(f.fileno()).st_size
++        if size < PAGE or size % PAGE:
++            raise QbwFormatError("file size is not a whole number of 4096-byte pages")
++        info = c.read_page0(f.read(PAGE))
++        n_pages = size // PAGE
++        if info["pages"] != n_pages:
++            raise QbwFormatError(f"page 0 says {info['pages']} pages but the file has {n_pages}")
++        params = Params(info["key_seed"])
++        digest = hashlib.sha256()
++        for pn in range(1, n_pages):
++            raw = f.read(PAGE)
++            digest.update(raw)
++            owner, rows = c.parse_logical(decode_page(raw, pn, params), pn)
++            by_owner[owner].extend(rows)
++        if f.read(1):
++            raise QbwFormatError("file grew while it was being read")
++        if "body_sha256" in info and digest.hexdigest() != info["body_sha256"]:
++            raise QbwFormatError("synthetic container body checksum mismatch")
+ 
+-    names = dict(c.parse_isystab(row) for row in by_owner.pop(c.OWNER_ISYSTAB, []))
++    names = {}
++    for row in by_owner.pop(c.OWNER_ISYSTAB, []):
++        tid, name = c.parse_isystab(row)
++        if tid < c.FIRST_TABLE_ID or tid in names:
++            raise QbwFormatError(f"invalid or duplicate table id {tid}")
++        names[tid] = name
+     cols: dict[int, dict[int, s.Column]] = collections.defaultdict(dict)
+     for row in by_owner.pop(c.OWNER_ISYSTABCOL, []):
+         tid, cid, col = c.parse_isystabcol(row)
++        if tid not in names:
++            raise QbwFormatError(f"column belongs to unknown table {tid}")
+         if cid in cols[tid]:
+             raise QbwFormatError(f"table {tid} has column {cid} twice")
+         cols[tid][cid] = col
+@@ -58,7 +74,7 @@
+             raise QbwFormatError(f"table {names[tid]}: {e}") from None
+     if by_owner:
+         raise QbwFormatError(f"rows owned by unknown tables: {sorted(by_owner)}")
+-    if len(set(names.values())) != len(names):
++    if len({n.lower() for n in names.values()}) != len(names):
+         raise QbwFormatError("duplicate table names")
+     return out
+ 
+@@ -68,7 +84,7 @@
+     check_output_path(out_path, overwrite, inputs=[qbw_path])
+     qbw = read_qbw(qbw_path)
+     counts = {}
+-    with atomic_target(out_path) as tmp:
++    with atomic_target(out_path, overwrite=overwrite) as tmp:
+         db = sqlite3.connect(tmp)
+         try:
+             for name, (cols, rows) in qbw.tables.items():
+--- a/qbsynth/qbw/schema.py
++++ b/qbsynth/qbw/schema.py
+@@ -11,7 +11,7 @@
+ 
+ DOM_INT, DOM_NUMERIC, DOM_DATE, DOM_TEXT, DOM_TIMESTAMP, DOM_TINYINT = 2, 3, 6, 7, 13, 19
+ 
+-DATE_COLUMNS = {"transaction_date", "due_date", "hire_date"}
++DATE_COLUMNS = {"transaction_date", "due_date", "hire_date", "termination_date"}
+ INT_COLUMNS = {"type", "link_type", "tax_rate_bp"}
+ TEXT_COLUMNS = {"name", "memo", "doc_num", "item_type", "account_num", "key", "value"}
+ LONG_TEXT = {"value": 4000}  # width > 255 turns on the decoder's long-text forms
+--- a/qbsynth/qbw/writer.py
++++ b/qbsynth/qbw/writer.py
+@@ -1,10 +1,11 @@
+ """SQLite (qbsynth layout) -> .qbw container."""
+ from __future__ import annotations
+ 
++import hashlib
+ import os
+ import sqlite3
+ 
+-from ..fileio import OutputPathError, atomic_target, check_qbw_path
++from ..fileio import atomic_target, check_qbw_path, open_sqlite_readonly
+ from . import container as c
+ from . import rows as r
+ from . import schema as s
+@@ -41,41 +42,59 @@
+     check_qbw_path(out_path, overwrite, inputs=[sqlite_path])
+     if not os.path.isfile(sqlite_path):
+         raise FileNotFoundError(sqlite_path)
+-    db = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
++    db = open_sqlite_readonly(sqlite_path)
+     try:
++        # Keep metadata and all streamed row queries in a single read snapshot.
++        db.execute("BEGIN")
+         if key_seed is None:
+             key_seed = default_key_seed(db)
++        if type(key_seed) is not int:
++            raise QbwFormatError("key seed must be an integer")
+         names = [n for (n,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY rowid")
+                  if n not in SKIPPED_TABLES]
+         tables = []
+-        for name in names:
+-            cols = [s.classify(row[1]) for row in db.execute(f'PRAGMA table_info("{name}")')]
+-            if not c.NAME_RE.fullmatch(name):
++        cat_tab, cat_col, obj = [], [], 1
++        for i, name in enumerate(names):
++            if not c.NAME_RE.fullmatch(name) or len(name) > 255:
+                 raise s.SchemaError(f"table name {name!r} cannot be stored")
+-            data = db.execute(f'SELECT * FROM "{name}"').fetchall()
+-            tables.append((name, cols, [r.encode_row(cols, list(row)) for row in data]))
++            columns = [s.classify(row[1]) for row in db.execute(f'PRAGMA table_info("{name}")')]
++            tid = c.FIRST_TABLE_ID + i
++            cat_tab.append(c.isystab_row(tid, name))
++            for j, col in enumerate(columns, 1):
++                if not c.NAME_RE.fullmatch(col.name) or len(col.name) > 255:
++                    raise s.SchemaError(f"column name {col.name!r} cannot be stored")
++                cat_col.append(c.isystabcol_row(tid, j, col, obj))
++                obj += 1
++            tables.append((tid, name, columns))
++
++        params = Params(key_seed)
++        digest = hashlib.sha256()
++        pn, count = 1, 0
++        with atomic_target(out_path, overwrite=overwrite) as tmp:
++            with open(tmp, "wb") as f:
++                f.write(bytes(PAGE))
++
++                def emit(owner, rows):
++                    nonlocal pn
++                    for chunk in c.iter_row_pages(rows):
++                        page = _encode_with_check(c.build_logical(pn, owner, chunk), pn, params)
++                        f.write(page)
++                        digest.update(page)
++                        pn += 1
++
++                emit(c.OWNER_ISYSTAB, cat_tab)
++                emit(c.OWNER_ISYSTABCOL, cat_col)
++                for tid, name, columns in tables:
++                    def encoded_rows():
++                        nonlocal count
++                        for row in db.execute(f'SELECT * FROM "{name}"'):
++                            count += 1
++                            yield r.encode_row(columns, row)
++                    emit(tid, encoded_rows())
++
++                f.seek(0)
++                f.write(c.build_page0(key_seed, pn, digest.hexdigest()))
++        return {"pages": pn, "tables": len(tables), "rows": count,
++                "key_seed": key_seed, "bytes": pn * PAGE}
+     finally:
+         db.close()
+-
+-    cat_tab = [c.isystab_row(c.FIRST_TABLE_ID + i, n) for i, (n, _, _) in enumerate(tables)]
+-    cat_col, obj = [], 1
+-    for i, (_, cols, _) in enumerate(tables):
+-        for j, col in enumerate(cols, 1):
+-            cat_col.append(c.isystabcol_row(c.FIRST_TABLE_ID + i, j, col, obj))
+-            obj += 1
+-    groups = [(c.OWNER_ISYSTAB, cat_tab), (c.OWNER_ISYSTABCOL, cat_col)]
+-    groups += [(c.FIRST_TABLE_ID + i, rows) for i, (_, _, rows) in enumerate(tables)]
+-
+-    params = Params(key_seed)
+-    pages, pn = [], 1
+-    for owner, rows in groups:
+-        for chunk in c.pack_rows(rows):
+-            pages.append(_encode_with_check(c.build_logical(pn, owner, chunk), pn, params))
+-            pn += 1
+-    with atomic_target(out_path) as tmp:
+-        with open(tmp, "wb") as f:
+-            f.write(c.build_page0(key_seed, len(pages) + 1))
+-            for raw in pages:
+-                f.write(raw)
+-    return {"pages": len(pages) + 1, "tables": len(tables), "rows": sum(len(t[2]) for t in tables),
+-            "key_seed": key_seed, "bytes": (len(pages) + 1) * PAGE}
+--- a/qbsynth/store.py
++++ b/qbsynth/store.py
+@@ -42,7 +42,7 @@
+     """Write the company. Returns {table: row count}. The file is built under a
+     temporary name and moved into place, so a failure never leaves a half file."""
+     check_output_path(path, overwrite)
+-    with atomic_target(path) as tmp:
++    with atomic_target(path, overwrite=overwrite) as tmp:
+         db = sqlite3.connect(tmp)
+         try:
+             counts = _write(db, company)
+@@ -53,7 +53,7 @@
+ 
+ 
+ def _write(db, c: m.Company) -> dict[str, int]:
+-    master_ts = m.ts_text(dt.datetime.combine(c.start, dt.time(6, 0)))
++    master_ts = c.meta.get("company_created_tms", m.ts_text(dt.datetime.combine(c.start, dt.time(6, 0))))
+     counts: dict[str, int] = {}
+ 
+     def table(name, cols, rows):
+--- a/qbsynth/validate.py
++++ b/qbsynth/validate.py
+@@ -14,7 +14,7 @@
+               every line has a header; _export_report lists every table with the right count
+   ids         unique line target ids, unique transaction ids, unique master ids,
+               all references resolve, no account, customer or vendor is its own ancestor
+-  dates       every date and timestamp parses and lies in [books start, file created];
++  dates       every date and timestamp parses and lies in its declared company/transaction/file window;
+               line timestamps equal their header's; link timestamps equal their payment's; due date >= date; hire date <= created
+   balance     each transaction sums to zero; debits = credits; assets = liabilities + equity + income;
+               stored account, customer and vendor balances equal their entries
+@@ -34,7 +34,7 @@
+ from dataclasses import dataclass, field
+ 
+ from . import model as m
+-from .fileio import SQLITE_HEADER
++from .fileio import SQLITE_HEADER, open_sqlite_readonly
+ from .store import REQUIRED_TABLES
+ 
+ NON_POSTING = ("estimate", "sales_order", "purchase_order", "audit")
+@@ -127,7 +127,7 @@
+     with open(path, "rb") as f:
+         if f.read(16) != SQLITE_HEADER:
+             raise ValueError(f"{path} is not an SQLite file")
+-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
++    db = open_sqlite_readonly(path)
+     rep = Report()
+     try:
+         _validate(db, rep)
+@@ -153,6 +153,14 @@
+     start = ctx.date(meta.get("books_start_date"), "qbsynth_meta books_start_date")
+     created = ctx.date(meta.get("file_created_date"), "qbsynth_meta file_created_date")
+     created_at = ctx.stamp(meta.get("file_created_tms"), "qbsynth_meta file_created_tms")
++    # Old fixtures omitted the lifecycle keys and therefore used start/created.
++    if "company_created_date" in meta or "company_created_tms" in meta:
++        company_date = ctx.date(meta.get("company_created_date"), "qbsynth_meta company_created_date")
++        company_at = ctx.stamp(meta.get("company_created_tms"), "qbsynth_meta company_created_tms")
++    else:
++        company_date = start
++        company_at = dt.datetime.combine(start, dt.time()) if start else None
++    data_end = ctx.date(meta.get("data_end_date"), "qbsynth_meta data_end_date") if "data_end_date" in meta else created
+     ctx.flush()
+     if rep.issues:
+         return
+@@ -160,7 +168,13 @@
+         rep.issues.append(f"file created {created} before books start {start}")
+     if created_at.date() != created:
+         rep.issues.append("file_created_tms is not on the file_created_date")
+-    window = (start, created, created_at)
++    if company_at.date() != company_date:
++        rep.issues.append("company_created_tms is not on the company_created_date")
++    if not company_date <= start <= data_end <= created or company_at > created_at:
++        rep.issues.append("invalid company/transaction/file date window")
++    if rep.issues:
++        return
++    window = (start, data_end, created_at)
+ 
+     acct_type = {_i(a): _i(t) for a, t in db.execute("SELECT account_id, type FROM abmc_account_user")}
+     lines = _load_lines(db, tables, ctx)
+@@ -169,7 +183,7 @@
+     _check_structure(db, tables, rep)
+     _check_ids(db, tables, lines, rep)
+     _check_headers(db, tables, lines, window, ctx)
+-    _check_masters(db, window, ctx)
++    _check_masters(db, company_at, created_at, ctx)
+     _check_references(db, lines, acct_type, rep)
+     _check_balanced(lines, rep)
+     _check_balances(db, lines, acct_type, ctx)
+@@ -287,14 +301,14 @@
+             rep.issues.append(f"{h}: {len(problems)} problems, e.g. {problems[0]}")
+ 
+ 
+-def _check_masters(db, window, ctx):
+-    start, created, created_at = window
++def _check_masters(db, company_at, created_at, ctx):
++    created = created_at.date()
+     rep = ctx.rep
+     for t in ("abmc_account_user", "abmc_customer_user", "abmc_vendor_user", "abmc_employee", "abmc_item_user"):
+         bad = 0
+         for (ts,) in db.execute(f'SELECT db_created_tms FROM "{t}"'):
+             tt = ctx.stamp(ts, f"{t}.db_created_tms")
+-            if tt is not None and not (start <= tt.date() and tt <= created_at):
++            if tt is not None and not (company_at <= tt <= created_at):
+                 bad += 1
+         if bad:
+             rep.issues.append(f"{t}: {bad} rows created outside the file's window")
+--- /dev/null
++++ b/tests/test_generator_regressions.py
+@@ -0,0 +1,157 @@
++"""Regression checks for the synthetic generator and its container boundary."""
++import hashlib
++import json
++
++import pytest
++
++from qbsynth import generate_company, write_sqlite, validate, condense
++from qbsynth.cli import main
++from qbsynth.qbw import read_qbw, write_qbw, QbwFormatError
++from qbsynth.qbw import container as c
++from qbsynth.qbw.layers import PAGE
++from qbsynth.fileio import atomic_target
++
++
++def test_literal_sqlite_paths(tmp_path):
++    source = tmp_path / "company #1? 100%.sqlite"
++    write_sqlite(generate_company("2024-01-01", "2024-01-07", seed=3), str(source))
++    assert validate(str(source)).ok
++    assert condense(str(source)).n_customers > 0
++    output = tmp_path / "company.qbw"
++    write_qbw(str(source), str(output))
++    assert read_qbw(str(output)).tables
++
++
++@pytest.mark.parametrize("metadata", [[], None, True, {"format": c.FORMAT, "version": True, "key_seed": 1, "pages": 2},
++    {"format": c.FORMAT, "version": 1, "key_seed": True, "pages": 2},
++    {"format": c.FORMAT, "version": 1, "key_seed": 1, "pages": 0},
++    {"format": c.FORMAT, "version": 1, "key_seed": 1, "pages": 2, "body_sha256": "bad"}])
++def test_malformed_header_is_rejected(metadata):
++    header = bytearray(c.build_page0(1, 2))
++    header[c.INFO_AT:c.INFO_AT + 1024] = json.dumps(metadata).encode().ljust(1024, b"\0")
++    with pytest.raises(QbwFormatError):
++        c.read_page0(header)
++    assert not c.is_ours(header)
++
++
++def test_body_integrity_and_legacy_reader(tmp_path):
++    db = str(tmp_path / "a.sqlite")
++    q = tmp_path / "a.qbw"
++    write_sqlite(generate_company("2024-01-01", "2024-01-07", seed=3), db)
++    write_qbw(db, str(q))
++    raw = q.read_bytes()
++    header = c.read_page0(raw[:PAGE])
++    assert header["body_sha256"] == hashlib.sha256(raw[PAGE:]).hexdigest()
++    # The old format had no checksum; it remains readable.
++    legacy = tmp_path / "old.qbw"
++    legacy.write_bytes(c.build_page0(header["key_seed"], header["pages"]) + raw[PAGE:])
++    assert read_qbw(str(legacy)).tables == read_qbw(str(q)).tables
++    # Toggle an unused trailer byte. Old readers could silently accept this.
++    corrupted = bytearray(raw)
++    corrupted[PAGE * 2 - 1] ^= 1
++    q.write_bytes(corrupted)
++    with pytest.raises(QbwFormatError, match="checksum"):
++        read_qbw(str(q))
++
++
++def test_generate_preflights_both_outputs(tmp_path):
++    db = tmp_path / "new.sqlite"
++    foreign = tmp_path / "foreign.qbw"
++    foreign.write_bytes(b"not a synthetic container")
++    assert main(["generate", "--start", "2024-01-01", "--created", "2024-01-02",
++                 "--out", str(db), "--qbw", str(foreign), "--force"]) == 2
++    assert not db.exists()
++    assert foreign.read_bytes() == b"not a synthetic container"
++
++
++def test_atomic_target_does_not_clobber_late_file(tmp_path):
++    destination = str(tmp_path / "result.sqlite")
++    with pytest.raises(FileExistsError):
++        with atomic_target(destination, overwrite=False) as stage:
++            with open(stage, "wb") as f:
++                f.write(b"generated")
++            with open(destination, "wb") as f:
++                f.write(b"concurrent")
++    assert (tmp_path / "result.sqlite").read_bytes() == b"concurrent"
++    assert not list(tmp_path.glob("*.partial"))
++
++
++def test_large_customer_and_vendor_lists_have_distinct_names():
++    from qbsynth import Profile
++    profile = Profile(n_customers=2100, n_vendors=2100, n_employees=0,
++                      invoices_per_month=0, bills_per_month=0, checks_per_month=0)
++    company = generate_company("2024-01-01", "2024-01-01", profile, seed=1)
++    customers = {p.name for p in company.customers if p.parent_id is None}
++    vendors = {p.name for p in company.vendors}
++    assert len(customers) == 2100
++    assert len(vendors) == 2102
++    assert not customers & vendors
++
++
++def test_distinct_company_and_financial_window(tmp_path):
++    import datetime as dt
++    import sqlite3
++    db, q, back = (str(tmp_path / x) for x in ("lifecycle.sqlite", "lifecycle.qbw", "back.sqlite"))
++    company = generate_company("2024-01-03", "2024-04-15", seed=2,
++                               company_created="2023-12-10", data_end="2024-03-31")
++    assert company.created == dt.date(2024, 4, 15)
++    assert all(dt.date(2024, 1, 3) <= t.date <= dt.date(2024, 3, 31) for t in company.txns)
++    write_sqlite(company, db)
++    with sqlite3.connect(db) as conn:
++        assert conn.execute("SELECT DISTINCT db_created_tms FROM abmc_account_user").fetchall() == [
++            ("2023-12-10 06:00:00",)]
++    assert validate(db).ok
++    write_qbw(db, q)
++    from qbsynth.qbw import export_sqlite
++    export_sqlite(q, back)
++    assert validate(back).ok
++    with sqlite3.connect(db) as a, sqlite3.connect(back) as b:
++        assert list(a.iterdump()) == list(b.iterdump())
++
++
++@pytest.mark.parametrize("company_created,data_end", [
++    ("2024-02-01", "2024-03-31"), ("2023-12-10", "2023-12-31"),
++    ("2023-12-10", "2024-04-16")])
++def test_invalid_lifecycle_is_rejected(company_created, data_end):
++    with pytest.raises(ValueError):
++        generate_company("2024-01-03", "2024-04-15",
++                         company_created=company_created, data_end=data_end)
++
++
++def test_validator_checks_company_creation_and_data_cutoff(tmp_path):
++    import sqlite3
++    db = str(tmp_path / "lifecycle.sqlite")
++    write_sqlite(generate_company("2024-01-03", "2024-04-15", seed=2,
++                                  company_created="2023-12-10", data_end="2024-03-31"), db)
++    with sqlite3.connect(db) as conn:
++        conn.execute("UPDATE abmc_account_user SET db_created_tms = '2023-12-09 06:00:00'")
++        conn.execute("UPDATE qbsynth_meta SET value = '2024-01-03' WHERE key = 'data_end_date'")
++    rep = validate(db)
++    assert not rep.ok
++    assert any("abmc_account_user" in issue and "outside" in issue for issue in rep.issues)
++    assert any("date" in issue and "outside" in issue for issue in rep.issues)
++
++
++def test_lifecycle_cli(tmp_path):
++    db = str(tmp_path / "lifecycle.sqlite")
++    assert main(["generate", "--start", "2024-01-03", "--created", "2024-04-15",
++                 "--company-created", "2023-12-10", "--data-end", "2024-03-31",
++                 "--out", db]) == 0
++    assert validate(db).ok
++
++
++def test_nullable_termination_date_survives_roundtrip(tmp_path):
++    import sqlite3
++    from qbsynth.qbw import export_sqlite
++    db, q, back = (str(tmp_path / x) for x in ("employee.sqlite", "employee.qbw", "back.sqlite"))
++    write_sqlite(generate_company("2024-01-01", "2024-02-29", seed=5), db)
++    with sqlite3.connect(db) as conn:
++        conn.execute("ALTER TABLE abmc_employee ADD COLUMN termination_date")
++        conn.execute("UPDATE abmc_employee SET termination_date = '2024-02-15' WHERE employee_id = 1")
++    write_qbw(db, q)
++    export_sqlite(q, back)
++    with sqlite3.connect(db) as a, sqlite3.connect(back) as b:
++        assert a.execute("PRAGMA table_info(abmc_employee)").fetchall() == b.execute(
++            "PRAGMA table_info(abmc_employee)").fetchall()
++        assert a.execute("SELECT * FROM abmc_employee ORDER BY employee_id").fetchall() == b.execute(
++            "SELECT * FROM abmc_employee ORDER BY employee_id").fetchall()
+--- a/tests/test_qbw_legacy.py
++++ b/tests/test_qbw_legacy.py
+@@ -1,7 +1,7 @@
+ """The synthetic .qbw read by the ORIGINAL decoder's own routines (env-gated: QBW_DECODER_DIR).
+ 
+ The old decoder learns K and the 36 step slots from the bytes themselves; this test asserts it recovers
+-the values qbsynth used. The sector-7 table C cannot be learned from a synthetic file, so qbsynth's
++the values qbsynth used and compares every decoded value. The sector-7 table C cannot be learned from a synthetic file, so qbsynth's
+ Params.c7_table() is supplied -- the one input that is not independent."""
+ import contextlib
+ import importlib.util
+@@ -16,6 +16,7 @@
+ from qbsynth.qbw import write_qbw
+ from qbsynth.qbw.container import PAGE, read_page0
+ from qbsynth.qbw.layers import Params
++from qbsynth.qbw.schema import classify, DOM_DATE, DOM_NUMERIC
+ from qbsynth.model import parse_cents
+ from conftest import SMALL
+ 
+@@ -55,3 +56,22 @@
+         want = [tuple(r) for r in a.execute(f'SELECT * FROM "{t}" ORDER BY rowid')]
+         got = [tuple(r) for r in b.execute(f'SELECT * FROM "{t}" ORDER BY rowid')]
+         assert len(want) == len(got), t
++        columns = [classify(r[1]) for r in a.execute(f'PRAGMA table_info("{t}")')]
++
++        def normalize(rows):
++            # Legacy export writes dates with an explicit midnight time, and
++            # decimals omit redundant trailing zeroes. Other values must match.
++            def value(col, item):
++                if item is None:
++                    return None
++                if col.domain == DOM_DATE:
++                    if len(item) == 19:
++                        assert item[10:] == " 00:00:00"
++                    return item[:10]
++                if col.domain == DOM_NUMERIC:
++                    return parse_cents(item)
++                return item
++
++            return [tuple(value(col, it) for col, it in zip(columns, row)) for row in rows]
++
++        assert normalize(want) == normalize(got), t

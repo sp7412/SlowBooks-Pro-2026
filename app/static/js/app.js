@@ -3765,6 +3765,7 @@ const App = {
             const auth = await fetch('/api/auth/status', { credentials: 'same-origin' });
             if (auth.ok) {
                 const a = await auth.json();
+                App.qbwPreview = a.qbw_preview === true;
                 if (a.user) App.setRole(a.user.role, a.user.username);
                 // the installed app's icon: the company logo's, or the turtle's (pwa.js)
                 if (window.SlowBooksAppIcon) window.SlowBooksAppIcon(a.app_manifest_url, a.app_touch_icon_url);
