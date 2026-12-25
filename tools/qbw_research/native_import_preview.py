@@ -33,6 +33,10 @@ def gate(db):
         raise PreviewError("source integrity check failed")
     allocation=dict(db.execute("SELECT metric,count FROM _allocation_report"))
     forward=dict(db.execute("SELECT metric,count FROM _forwarding_report"))
+    if allocation.get("synthetic_fixture") not in (None,0):
+        raise PreviewError("synthetic fixture cannot be imported as native QuickBooks data")
+    if "native_candidate" in allocation and allocation["native_candidate"]!=1:
+        raise PreviewError("source not classified as a native QuickBooks candidate")
     if allocation.get("verified_layout")!=1 or type(allocation.get("free_pages")) is not int or allocation["free_pages"]<0:
         raise PreviewError("unverified dbspace allocation")
     if not {"stubs","resolved","unresolved","duplicate_roots","chunk_target_conflicts"}<=forward.keys():
@@ -86,7 +90,9 @@ def preview(path):
         with contextlib.closing(sqlite3.connect(target)) as db:
             db.execute("PRAGMA query_only=ON");db.execute("PRAGMA trusted_schema=OFF")
             return {"format":"native-qbw-decoded-preview-v1",**gate(db),**reconciliation(db),
-                    "native_engine_compatible":False,"postable":False,"source_template_required":True}
+                    "native_engine_compatible":False,"postable":False,"source_template_required":True,
+                    "source_provenance_verified":False,
+                    "source_classification":"unverified-native-style-candidate"}
 
 
 if __name__=="__main__":
