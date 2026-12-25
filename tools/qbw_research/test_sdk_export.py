@@ -1,6 +1,7 @@
 """Offline tests only. Neither a live company nor COM are used."""
 
 from datetime import date
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -29,6 +30,10 @@ ROW = """<JournalEntryRet><TxnID>TX-1</TxnID><TxnDate>2025-12-31</TxnDate>
 <Amount>6.16</Amount></JournalCreditLine></JournalEntryRet>"""
 
 
+SECOND = replace(SAMPLE, reference="SB0002")
+BATCH = (SAMPLE, SECOND)
+
+
 class Fake:
     def __init__(self):
         self.added = []
@@ -36,6 +41,10 @@ class Fake:
         self.row = ROW
         self.status = "Info"
         self.match = ""
+        self.second_match = ""
+        self.second_id = "TX-2"
+        self.second_reopened = None
+        self.late_match = False
         self.active = "true"
         self.automatic = "false"
         self.calls = []
@@ -60,18 +69,30 @@ class Fake:
         elif request.tag == "JournalEntryAddRq":
             self.added.append(request)
             body = ROW
+            if request.findtext("./JournalEntryAdd/RefNumber") == SECOND.reference:
+                body = ROW.replace("TX-1", self.second_id).replace(
+                    SAMPLE.reference, SECOND.reference
+                )
         elif (
             request.tag == "JournalEntryQueryRq"
-            and request.findtext("TxnID") == "TX-1"
+            and request.findtext("TxnID") in ("TX-1", "TX-2")
             and request.findtext("IncludeLineItems") == "true"
         ):
             self.reads += 1
             body = self.row
-        elif (
-            request.tag == "JournalEntryQueryRq"
-            and request.findtext("RefNumber") == "SB0001"
+            if request.findtext("TxnID") == "TX-2":
+                body = ROW.replace("TX-1", "TX-2").replace(
+                    SAMPLE.reference, SECOND.reference
+                )
+                if self.reads == 4 and self.second_reopened is not None:
+                    body = self.second_reopened
+        elif request.tag == "JournalEntryQueryRq" and request.findtext("RefNumber") in (
+            SAMPLE.reference,
+            SECOND.reference,
         ):
             body = self.match
+            if request.findtext("RefNumber") == SECOND.reference:
+                body = ROW if self.added and self.late_match else self.second_match
             status = 0 if body else 1
         else:
             raise AssertionError("unexpected request")
@@ -168,7 +189,7 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(sdk.ValidationError):
                 sdk._send(lambda _: bad, "JournalEntryQuery", absent=True)
 
-    def _publish(self, scenario):
+    def _publish(self, scenario, journals=SAMPLE):
         f = self.fake
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -186,6 +207,8 @@ class ExportTests(unittest.TestCase):
                     else next(Path(temp.name).glob("sdk-lab-*/Trial.qbw"))
                 )
                 return "CLEAN"
+            if "POST 2:" in prompt:
+                return "POST 2"
             if "POST:" in prompt:
                 return "POST"
             if scenario == "race":
@@ -201,7 +224,7 @@ class ExportTests(unittest.TestCase):
             "builtins.input", confirm
         ):
             try:
-                result = sdk._publish(SAMPLE, source, dest)
+                result = sdk._publish(journals, source, dest)
             finally:
                 self.assertEqual(source.read_bytes(), b"original")
                 self.assertTrue(f.closed and f.ended)
@@ -242,3 +265,46 @@ class ExportTests(unittest.TestCase):
     def test_publication_race(self):
         with self.assertRaises(FileExistsError):
             self._publish("race")
+
+    def test_batch_publication_and_reopen(self):
+        result = self._publish("ok", BATCH)
+        self.assertEqual((result["journals"], result["splits"]), (2, 6))
+        self.assertEqual(self.fake.reads, 4)
+        self.assertEqual(self.fake.calls.count("AccountQueryRq"), 2)
+        self.assertEqual(len(self.fake.added), 2)
+
+    def test_batch_preflight_all_refs_before_any_write(self):
+        self.fake.second_match = ROW
+        with self.assertRaises(sdk.ValidationError):
+            self._publish("conflict", BATCH)
+        self.assertEqual(self.fake.added, [])
+
+    def test_batch_requires_count_and_unique_refs(self):
+        for journals in (BATCH, (SAMPLE, SAMPLE), ()):
+            with self.assertRaises(sdk.ValidationError):
+                sdk._transfer_batch(self.fake.call, journals, lambda _: "POST")
+        self.assertEqual(self.fake.added, [])
+
+    def test_batch_late_conflict_never_retries_or_publishes(self):
+        self.fake.late_match = True
+        with self.assertRaises(sdk.ValidationError):
+            self._publish("late", BATCH)
+        self.assertEqual(len(self.fake.added), 1)
+
+    def test_batch_reused_transaction_id(self):
+        self.fake.second_id = "TX-1"
+        with self.assertRaises(sdk.ValidationError):
+            self._publish("reused", BATCH)
+        self.assertEqual(len(self.fake.added), 2)
+        self.assertEqual(self.fake.reads, 1)
+
+    def test_batch_reopen_detects_changed_last_journal(self):
+        self.fake.second_reopened = (
+            ROW.replace("TX-1", "TX-2")
+            .replace(SAMPLE.reference, SECOND.reference)
+            .replace("6.16", "6.17", 1)
+        )
+        with self.assertRaises(sdk.ValidationError):
+            self._publish("changed", BATCH)
+        self.assertEqual(len(self.fake.added), 2)
+        self.assertEqual(self.fake.reads, 4)

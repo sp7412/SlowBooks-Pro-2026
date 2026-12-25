@@ -1,4 +1,4 @@
-"""One manual journal from disposable SlowBooks books to a Desktop lab copy.
+"""Reviewed manual journals from disposable SlowBooks books to a Desktop lab copy.
 
 Only an authorized, in-process lab caller may supply the clean read session,
 the reviewed account crosswalk and both paths. No uploaded XML, arbitrary
@@ -56,8 +56,19 @@ def _enabled():
     )
 
 
+MAX_JOURNALS = 25
+MAX_SPLITS = 50
+
+
 def prepare(db, end, accounts):
-    """Project the sole manual journal and check existing accrual reports."""
+    """Retain the original single-journal contract."""
+    journals = prepare_batch(db, end, end, accounts)
+    require(len(journals) == 1, "requires exactly one test journal")
+    return journals[0]
+
+
+def prepare_batch(db, start, end, accounts):
+    """The dates bound the entire synthetic company, never a partial export."""
     _enabled()
     from app.models.accounts import Account, detail_type_problem
     from app.models.transactions import (
@@ -69,7 +80,9 @@ def prepare(db, end, accounts):
     import slowbooks_source
 
     require(
-        type(end) is date and not (db.new or db.deleted or db.dirty),
+        type(start) is type(end) is date
+        and start <= end
+        and not (db.new or db.deleted or db.dirty),
         "clean company read transaction required",
     )
     require(
@@ -77,46 +90,62 @@ def prepare(db, end, accounts):
         "explicit source account mapping required",
     )
     with db.no_autoflush, closing(sqlite3.connect(":memory:")) as out:
-        tx = db.query(Transaction).limit(2).all()
-        require(len(tx) == 1, "requires exactly one test journal")
-        tx = tx[0]
-        require(
-            tx.source_type == "manual"
-            and tx.date == end
-            and not tx.is_adjusting
-            and all(
-                getattr(tx, k) is None
-                for k in (
-                    "source_id",
-                    "source_ref",
-                    "source_kind",
-                    "source_difference",
-                    "replaces_id",
-                    "replaced_by_id",
-                    "class_id",
-                    "job_id",
-                    "vendor_id",
-                )
-            ),
-            "unmapped or ineligible journal",
-        )
-        require(
-            isinstance(tx.reference, str)
-            and re.fullmatch("SB[0-9A-Z]{1,9}", tx.reference),
-            "expected unique SB lab reference",
-        )
-        lines = (
-            db.query(TransactionLine)
-            .execution_options(**{LEDGER_BASIS_OPTION: READ_ALL})
-            .order_by(TransactionLine.id)
-            .limit(51)
+        transactions = (
+            db.query(Transaction)
+            .populate_existing()
+            .order_by(Transaction.date, Transaction.id)
+            .limit(MAX_JOURNALS + 1)
             .all()
         )
         require(
-            2 <= len(lines) <= 50
+            1 <= len(transactions) <= MAX_JOURNALS, "journal count outside lab bounds"
+        )
+        for tx in transactions:
+            require(
+                tx.source_type == "manual"
+                and start <= tx.date <= end
+                and not tx.is_adjusting
+                and all(
+                    getattr(tx, k) is None
+                    for k in (
+                        "source_id",
+                        "source_ref",
+                        "source_kind",
+                        "source_difference",
+                        "replaces_id",
+                        "replaced_by_id",
+                        "class_id",
+                        "job_id",
+                        "vendor_id",
+                    )
+                ),
+                "unmapped or ineligible journal",
+            )
+            require(
+                isinstance(tx.reference, str)
+                and re.fullmatch("SB[0-9A-Z]{1,9}", tx.reference),
+                "expected unique SB lab reference",
+            )
+        require(
+            len({tx.reference for tx in transactions}) == len(transactions),
+            "duplicate source journal reference",
+        )
+        split_counts = Counter()
+        eligible = {tx.id for tx in transactions}
+        lines = (
+            db.query(TransactionLine)
+            .populate_existing()
+            .execution_options(**{LEDGER_BASIS_OPTION: READ_ALL})
+            .order_by(TransactionLine.id)
+            .limit(MAX_SPLITS * len(transactions) + 1)
+            .all()
+        )
+        split_counts.update(line.transaction_id for line in lines)
+        require(
+            set(split_counts) == eligible
+            and all(2 <= n <= MAX_SPLITS for n in split_counts.values())
             and all(
-                line.transaction_id == tx.id
-                and line.basis == "both"
+                line.basis == "both"
                 and not line.is_billable
                 and not line.cleared
                 and all(
@@ -148,8 +177,8 @@ def prepare(db, end, accounts):
             "missing, extraneous or overlapping mapping",
         )
         targets = []
-        for key, target in accounts.items():
-            a = db.get(Account, key)
+        for key, target in sorted(accounts.items()):
+            a = db.get(Account, key, populate_existing=True)
             require(
                 a
                 and a.is_active
@@ -161,19 +190,37 @@ def prepare(db, end, accounts):
             )
             targets.append((target, TYPES[a.detail_type]))
         slowbooks_source._project(db, out, end)
-        mapped = []
-        for key, dr, cr in out.execute(
-            "SELECT account_id,debit,credit FROM postings ORDER BY line_id"
-        ):
-            cents = int((Decimal(dr) or Decimal(cr)) * 100)
-            require(0 < cents < 10**11, "amount outside lab bounds")
-            mapped.append(("Debit" if Decimal(dr) else "Credit", accounts[key], cents))
-        require(
-            len(lines) == len(mapped)
-            and sum(n if side == "Debit" else -n for side, _, n in mapped) == 0,
-            "posting projection mismatch",
-        )
-        return Journal(end, tx.reference, tuple(mapped), tuple(targets))
+        journals = []
+        net = Counter()
+        for tx in transactions:
+            mapped = []
+            for key, dr, cr in out.execute(
+                "SELECT account_id,debit,credit FROM postings WHERE journal_id=? ORDER BY line_id",
+                (tx.id,),
+            ):
+                cents = int((Decimal(dr) or Decimal(cr)) * 100)
+                require(0 < cents < 10**11, "amount outside lab bounds")
+                mapped.append(
+                    ("Debit" if Decimal(dr) else "Credit", accounts[key], cents)
+                )
+                net[key] += cents if Decimal(dr) else -cents
+            participating = {key for _, key, _ in mapped}
+            require(
+                len(participating) >= 2
+                and split_counts[tx.id] == len(mapped)
+                and sum(n if side == "Debit" else -n for side, _, n in mapped) == 0,
+                "posting projection mismatch",
+            )
+            journals.append(
+                Journal(
+                    tx.date,
+                    tx.reference,
+                    tuple(mapped),
+                    tuple(pair for pair in targets if pair[0] in participating),
+                )
+            )
+        require(any(net.values()), "trial balance would not change")
+        return tuple(journals)
 
 
 def _send(call, action, pairs=(), journal=None, *, absent=False):
@@ -233,6 +280,7 @@ def _verify(msg, journal, txn=None):
         (txn is None or got == txn)
         and _text(row, "RefNumber") == journal.reference
         and _text(row, "TxnDate") == journal.day.isoformat()
+        and len(row.findall("IsAdjustment")) <= 1
         and row.findtext("IsAdjustment", "false").lower() in ("false", "0"),
         "journal identity mismatch",
     )
@@ -283,7 +331,26 @@ def _readback(call, journal, txn):
 
 
 def _transfer(call, journal, confirm):
-    for target, kind in journal.accounts:
+    return _transfer_batch(call, (journal,), confirm)[0]
+
+
+def _absent(call, journal):
+    _send(call, "JournalEntryQuery", [("RefNumber", journal.reference)], absent=True)
+
+
+def _transfer_batch(call, journals, confirm):
+    count = len(journals)
+    require(
+        1 <= count <= MAX_JOURNALS and len({j.reference for j in journals}) == count,
+        "ambiguous batch",
+    )
+    targets = {}
+    for journal in journals:
+        for target, kind in journal.accounts:
+            require(
+                targets.setdefault(target, kind) == kind, "conflicting account mapping"
+            )
+    for target, kind in targets.items():
         msg = _send(call, "AccountQuery", [("ListID", target)])
         a = _one(msg, "AccountRet")
         require(
@@ -294,19 +361,30 @@ def _transfer(call, journal, confirm):
             and a.find("SpecialAccountType") is None,
             "unsupported or inactive target",
         )
+    for journal in journals:
+        _absent(call, journal)
+    approval = "POST" if count == 1 else f"POST {count}"
     require(
         confirm(
-            "Confirm the reviewed crosswalk, journal, base file and sole authorized test edit. Enter POST: "
+            f"Confirm the crosswalk, authorized base and all {count} reviewed journal(s). Enter {approval}: "
         )
-        == "POST",
+        == approval,
         "edit declined",
     )
-    _send(call, "JournalEntryQuery", [("RefNumber", journal.reference)], absent=True)
-    # Any failure after dispatch is indeterminate. Never retry this copy.
-    added = _send(call, "JournalEntryAdd", journal=journal)
-    txn = _verify(added, journal)
-    _readback(call, journal, txn)
-    return txn
+    ids = []
+    for journal in journals:
+        # Recheck after operator review and any preceding edits. No retries,
+        # including if the preceding edit succeeded and a later check fails.
+        _absent(call, journal)
+        added = _send(call, "JournalEntryAdd", journal=journal)
+        txn = _verify(added, journal)
+        require(
+            txn.casefold() not in {x.casefold() for x in ids},
+            "reused Desktop transaction ID",
+        )
+        _readback(call, journal, txn)
+        ids.append(txn)
+    return tuple(ids)
 
 
 def _identity(work, identity):
@@ -366,10 +444,11 @@ def _reports(call, scope):
     return checked
 
 
-def _trial(work, journal, confirm):
+def _trial(work, journals, confirm):
     identity = work.stat()
-    day = journal.day.isoformat()
-    scope = desktop._scope(day, day, "Accrual")
+    scope = desktop._scope(
+        journals[0].day.isoformat(), journals[-1].day.isoformat(), "Accrual"
+    )
 
     def clean(instruction):
         require(
@@ -384,7 +463,7 @@ def _trial(work, journal, confirm):
     clean("Open")
     with _session(work, identity) as call:
         before = _reports(call, scope)
-        txn = _transfer(call, journal, confirm)
+        ids = _transfer_batch(call, journals, confirm)
         after = _reports(call, scope)
     require(
         before["host"] == after["host"]
@@ -393,7 +472,8 @@ def _trial(work, journal, confirm):
     )
     clean("Close and reopen")
     with _session(work, identity) as call:
-        _readback(call, journal, txn)
+        for journal, txn in zip(journals, ids, strict=True):
+            _readback(call, journal, txn)
         require(_reports(call, scope) == after, "report persistence mismatch")
     require(
         confirm("Reconcile expected changes and close this company. Enter CLOSED: ")
@@ -444,7 +524,21 @@ def export_lab(db, end, accounts, source, destination):
     return _publish(journal, source, destination)
 
 
+def export_batch_lab(db, start, end, accounts, source, destination, *, reviewed):
+    """Require exact operator-reviewed source projection before opening Desktop."""
+    journals = prepare_batch(db, start, end, accounts)
+    require(
+        type(reviewed) is tuple and reviewed == journals,
+        "source or mapping changed since review",
+    )
+    require(os.name == "nt", "Windows Desktop lab required")
+    _local(Path(source))
+    _local(Path(destination))
+    return _publish(journals, source, destination)
+
+
 def _publish(journal, source, destination):
+    journals = (journal,) if isinstance(journal, Journal) else journal
     base, dest = desktop._source(source), Path(destination)
     require(
         dest.suffix.lower() == ".qbw"
@@ -466,7 +560,7 @@ def _publish(journal, source, destination):
         shutil.copyfile(base, work)
         require(_digest(work) == original and not work.samefile(base), "copy mismatch")
         try:
-            _trial(work, journal, input)
+            _trial(work, journals, input)
             _closed(work)
             _closed(base)
         except Exception:
@@ -480,8 +574,8 @@ def _publish(journal, source, destination):
         os.link(work, dest)
     return dict(
         format="slowbooks-sdk-journal-lab-v1",
-        journals=1,
-        splits=len(journal.lines),
+        journals=len(journals),
+        splits=sum(len(j.lines) for j in journals),
         sdk_readback=True,
         report_persistence=True,
         verify_data_operator_confirmed=True,

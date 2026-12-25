@@ -101,3 +101,69 @@ def test_sdk_prepare_postgres(postgres_lab, sdk_module):
             ("Credit", "200-ABC", 616),
         )
         assert not db.new and not db.dirty and not db.deleted
+
+
+EARLIER = date(2025, 12, 30)
+
+
+def _second(db, accounts, ref="SB0002", reverse=False):
+    bank, income = accounts
+    if reverse:
+        bank, income = income, bank
+    accounting.create_journal_entry(
+        db,
+        EARLIER,
+        "Second synthetic journal",
+        [
+            {"account_id": bank, "debit": Decimal("12.32")},
+            {"account_id": income, "credit": Decimal("12.32")},
+        ],
+        source_type="manual",
+        reference=ref,
+    )
+    db.commit()
+
+
+def _check_batch(db, sdk, accounts):
+    plan = sdk.prepare_batch(db, EARLIER, DAY, accounts)
+    assert [(j.reference, j.day, len(j.lines)) for j in plan] == [
+        ("SB0002", EARLIER, 2),
+        ("SB0001", DAY, 3),
+    ]
+    with pytest.raises(sdk.ValidationError):
+        sdk.prepare(db, DAY, accounts)
+    with pytest.raises(sdk.ValidationError, match="changed"):
+        sdk.export_batch_lab(
+            db, EARLIER, DAY, accounts, "unused", "unused", reviewed=plan[::-1]
+        )
+    assert not db.new and not db.dirty and not db.deleted
+
+
+def test_sdk_batch_order_and_scope(db_session, source):
+    sdk, _, accounts = source
+    _second(db_session, accounts)
+    _check_batch(db_session, sdk, accounts)
+
+
+def test_sdk_batch_postgres(postgres_lab, sdk_module):
+    _, Session, _ = postgres_lab
+    with Session() as db:
+        _, _, accounts = _create(
+            sdk_module, db, {a.account_number: a for a in db.query(Account)}
+        )
+        _second(db, accounts)
+    with Session() as db:
+        _check_batch(db, sdk_module, accounts)
+
+
+@pytest.mark.parametrize(
+    ("ref", "reverse", "error"),
+    [("SB0001", False, "duplicate"), ("SB0002", True, "trial balance")],
+)
+def test_sdk_batch_refuses_ambiguous_or_offsetting(
+    db_session, source, ref, reverse, error
+):
+    sdk, _, accounts = source
+    _second(db_session, accounts, ref, reverse)
+    with pytest.raises(sdk.ValidationError, match=error):
+        sdk.prepare_batch(db_session, EARLIER, DAY, accounts)
