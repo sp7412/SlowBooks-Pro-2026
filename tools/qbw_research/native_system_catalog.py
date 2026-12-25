@@ -7,6 +7,7 @@ metadata/headers. The independently decoded dbspace-wide free-page map excludes 
 """
 from collections import Counter, defaultdict
 from native_bitmap import decode_bitmap, decode_bitmap_prefix, BitmapError
+from native_dataset import resolve_dataset
 
 # Observed bootstrap IDs, corroborated by matching system-view schemas and
 # (for core index/object catalogs) independent link/bitmap evidence.
@@ -39,7 +40,7 @@ def source_columns(names, schemas, name):
 def column_signature(cols):
     return tuple((c["name"],c["domain"],c["width"]) for c in cols)
 
-def discover_schemas(names,schemas):
+def discover_schemas(names,schemas, *, allow_legacy_views=True):
     """Return explicitly labeled hypotheses, refusing missing/mismatched metadata.
 
     For nonbootstrap tables use the original ISYSTABCOL schema, requiring its
@@ -51,10 +52,14 @@ def discover_schemas(names,schemas):
     # Prefer exact catalog column definitions, including domain 31 maps.
     for owner, name in names.items():
         cols = schemas.get(owner)
-        if name.startswith("ISYS") and cols and [c.get("column_id") for c in cols] == list(range(1, len(cols)+1)):
-            found[owner] = (name, cols, "native catalog column definitions")
+        if name.upper().startswith("ISYS") and cols and [c.get("column_id") for c in cols] == list(range(1, len(cols)+1)):
+            found[owner] = (name.upper(), cols, "native catalog column definitions")
+    if not allow_legacy_views:
+        return found
     for owner,view in VIEWS.items():
-        if owner in found:continue
+        # Never assign the historical bootstrap ID when the actual catalog
+        # identifies the same role at a different owner.
+        if owner in found or any(n.upper()=="I"+view for n in names.values()):continue
         source=source_columns(names,schemas,view)
         if not source:continue
         if owner in CORE:
@@ -99,8 +104,7 @@ def native_index_headers(data):
         candidates=[]
         pos=ring.find(key)
         while 0<=pos<512:
-            rot=rp.sector_rotation(pos,0,0 if pn&1 else 1)
-            head=sec[rot:]+sec[:rot]
+            head=sec[pos:]+sec[:pos]
             if head[:4]==key and head[16]==5:
                 owner,index=int.from_bytes(head[24:28],"little"),int.from_bytes(head[28:32],"little")
                 if owner:candidates.append((owner,index))
@@ -117,12 +121,20 @@ def exact_walk(row,cols):
 
 def read_bitmap(pages,ref):
     import schema11 as s
-    if not isinstance(ref,s.LongRef) or ref.usize is not None:
-        raise BitmapError("unsupported bitmap descriptor")
-    data=s.chunk_bytes(pages,ref)
-    if data is None or len(data)<ref.total:
-        raise BitmapError("incomplete bitmap")
-    return decode_bitmap(data[:ref.total])
+    if isinstance(ref,s.LongRef) and ref.usize is None:
+        data=s.chunk_bytes(pages,ref)
+        if data is None or len(data)<ref.total:
+            raise BitmapError("incomplete bitmap")
+        return decode_bitmap(data[:ref.total])
+    if isinstance(ref,bytes):
+        return decode_bitmap(ref)
+    if isinstance(ref,str):
+        try:
+            data=b"".join(bytes([ord(c)]) if ord(c)<=255 and ord(c) in s.CP1252_UNDEFINED else c.encode("cp1252") for c in ref)
+        except UnicodeError:
+            raise BitmapError("invalid short bitmap text representation") from None
+        return decode_bitmap(data)
+    raise BitmapError("unsupported bitmap descriptor")
 
 def audit_maps(records,pages,expected, *, index=False):
     counts=Counter();claims={};conflicts=set();groups={}
@@ -158,23 +170,65 @@ def audit_maps(records,pages,expected, *, index=False):
     counts["groups"]=len(groups)
     return dict(counts)
 
+
+def discover_index_bitmap_fields(records,columns,pages,expected):
+    """Find the ordered physical-index/long-map field pair by root evidence.
+
+    Field positions and identifiers alone are not sufficient. A candidate
+    has to decode both sparse streams, put each available physical root in
+    the ordinary map only, and agree exactly with independent index headers
+    for at least one index. Tied candidate pairs remain unresolved.
+    """
+    candidates=[c["name"] for c in columns if c.get("domain")==31 or
+                c.get("domain") in (11,12,28) and c.get("width",0)>255]
+    # Decode once per field and catalog record; all pairs use the same
+    # candidate values. Unknown/not-present descriptors are not evidence.
+    from itertools import permutations
+    if len(candidates)>8:  # refuse an unbounded search over unknown fields
+        return None
+    entries=[]
+    for rec in records:
+        pair=(rec["table_id"],rec["phys_index_id"])
+        maps={}
+        for field in candidates:
+            try:maps[field]=read_bitmap(pages,rec[field]).pages
+            except (BitmapError,KeyError):pass
+        entries.append((pair,rec["root"],maps))
+    scores={}
+    for a,b in permutations(candidates,2):
+        checked=exact=0
+        invalid=False
+        for key,root,maps in entries:
+            if a not in maps or b not in maps:continue
+            ordinary,extension=maps[a],maps[b]
+            if root not in ordinary or root in extension:
+                invalid=True;break
+            checked+=1
+            exact+=int(ordinary|extension==expected.get(key,set()))
+        if not invalid and checked and exact:
+            scores[a,b]=(exact,checked)
+    if not scores:return None
+    best=max(scores.values())
+    winners=[pair for pair,score in scores.items() if score==best]
+    return winners[0] if len(winners)==1 else None
+
 def run_audit(data,pages,names,schemas,c7=None):
     import schema11 as s
     from forward11 import forwarding, live_rows
-    from dbspace11 import free_map, MapError, head_sectors, regional_planes, last_plane_zero_candidates
-    try:
-        allocation=free_map(data)
-    except MapError:
-        allocation=None
-    stale_rows=0
-    if allocation:
-        stale_rows=len(set(pages)&allocation.free_pages)
-        pages={pn:p for pn,p in pages.items() if pn not in allocation.free_pages}
+    from dbspace11 import MapError, head_sectors, regional_planes, last_plane_zero_candidates
+    dataset=resolve_dataset(data,pages,require_allocation=False)
+    allocation=dataset.allocation
+    stale_rows=len(set(pages)-set(dataset.pages))
+    pages=dataset.pages
+    table_owner,column_owner=dataset.table_owner,dataset.column_owner
+    names,schemas=dataset.names,dataset.schemas
     targets,stubs,forward_counts=forwarding(pages)
-    derived=discover_schemas(names,schemas)
+    # Real self-described catalogs do not need fixed bootstrap numbers.
+    derived=discover_schemas(names,schemas,allow_legacy_views=allocation is None)
     owner_pages=defaultdict(list)
     for p in pages.values():owner_pages[p.owner].append(p)
     decoded={}
+    index_columns=[]
     catalog_counts={}
     for owner,(view,cols,evidence) in derived.items():
         counts=Counter();core_rows=[];refs=set()
@@ -194,7 +248,20 @@ def run_audit(data,pages,names,schemas,c7=None):
         counts["typed_records"]=len(rows)
         # Only structural core records are retained for cross checks. No
         # credential/security catalog values are returned or serialized.
-        if owner in CORE or owner in (6,70):decoded[owner]=rows
+        logical_view=view[1:] if view.startswith("ISYS") else view
+        required={
+            "SYSIDX":{"table_id","index_id","phys_index_id"},
+            "SYSPHYSIDX":{"table_id","phys_index_id","root"},
+            "SYSIDXCOL":{"table_id","index_id","column_id"},
+            "SYSOBJECT":{"object_id"},
+            "SYSFKEY":{"foreign_table_id","foreign_index_id","primary_table_id","primary_index_id"},
+        }
+        fields={c["name"] for c in cols}
+        if logical_view in required and required[logical_view]<=fields:
+            if logical_view in decoded:
+                raise ValueError("ambiguous physical catalog role")
+            decoded[logical_view]=rows
+            if logical_view=="SYSPHYSIDX":index_columns=cols
         catalog_counts[view]={"owner":owner,"evidence":evidence,**dict(counts)}
     headers=native_index_headers(data)
     stale_indexes=0
@@ -203,34 +270,40 @@ def run_audit(data,pages,names,schemas,c7=None):
         headers={pn:pair for pn,pair in headers.items() if pn not in allocation.free_pages}
     expected=defaultdict(set)
     for pn,pair in headers.items():expected[pair].add(pn)
-    idx_rows=decoded.get(4,[])
-    index_records=[((r["table_id"],r["phys_index_id"]),r) for r in idx_rows]
+    idx_rows=decoded.get("SYSPHYSIDX",[])
+    bitmap_fields=discover_index_bitmap_fields(idx_rows,index_columns,pages,expected)
+    index_records=[]
+    if bitmap_fields:
+        a,b=bitmap_fields
+        index_records=[((r["table_id"],r["phys_index_id"]),
+                        dict(r,allocation_bitmap=r[a],long_value_bitmap=r[b])) for r in idx_rows]
     roots={(r["table_id"],r["phys_index_id"]):r["root"] for r in idx_rows}
-    logical=[r for r in decoded.get(3,[])]
+    logical=[r for r in decoded.get("SYSIDX",[])]
     logical_ids={(r["table_id"],r["index_id"]) for r in logical}
-    index_keys=decoded.get(5,[])
-    object_ids={r["object_id"] for r in decoded.get(60,[])}
+    index_keys=decoded.get("SYSIDXCOL",[])
+    object_ids={r["object_id"] for r in decoded.get("SYSOBJECT",[])}
     column_object_ids={c["object_id"] for cols in schemas.values() for c in cols}
     link_checks={
        "physical_root_header_matches":sum(headers.get(root)==pair for pair,root in roots.items()),
        "logical_to_physical_catalog_matches":sum((r["table_id"],r["phys_index_id"]) in roots for r in logical if r["phys_index_id"] is not None),
        "index_column_to_logical_matches":sum((r["table_id"],r["index_id"]) in logical_ids for r in index_keys),
-       "foreign_keys_with_both_index_links":sum((r["foreign_table_id"],r["foreign_index_id"]) in logical_ids and (r["primary_table_id"],r["primary_index_id"]) in logical_ids for r in decoded.get(6,[])),
+       "foreign_keys_with_both_index_links":sum((r["foreign_table_id"],r["foreign_index_id"]) in logical_ids and (r["primary_table_id"],r["primary_index_id"]) in logical_ids for r in decoded.get("SYSFKEY",[])),
        "column_object_ids":len(column_object_ids),
        "column_object_ids_in_object_catalog":len(column_object_ids&object_ids)}
     table_maps={}
     aux_claims=set()
     table_source=source_columns(names,schemas,"SYSTAB")
-    table_schema=schemas.get(1)
-    if not (table_schema and names.get(1)=="ISYSTAB" and
-            "tab_page_list" in {c["name"] for c in table_schema}):
+    table_schema=schemas.get(table_owner)
+    if not (table_schema and names.get(table_owner,"").upper() in ("ISYSTAB","ISYSTABLE") and
+            ({"tab_page_list","ext_page_list"} <= {c["name"] for c in table_schema}
+             or {"allocation_bitmap","long_value_bitmap"} <= {c["name"] for c in table_schema})):
         table_schema=None
-        if table_source and tuple(c["name"] for c in table_source)==TABLE_FIELDS:
+        if allocation is None and table_source and tuple(c["name"] for c in table_source)==TABLE_FIELDS:
             base=table_source[:-2]
             table_schema=base[:14]+bitmap_fields()+base[14:]
     if table_schema:
         rows=[];counts=Counter()
-        for p in owner_pages.get(1,[]):
+        for p in owner_pages.get(table_owner,[]):
             for _,row,t in live_rows(p,targets,stubs):
                 if not t:counts["untrusted"]+=1;continue
                 rec=exact_walk(row,table_schema)
@@ -297,7 +370,7 @@ def run_audit(data,pages,names,schemas,c7=None):
                 special["marker21_index_references"]+=len(bm.pages&headers.keys())
                 special["marker21_references"]+=len(bm.pages)
         special["bootstrap_mapped_pages"]=len(bootstrap)
-        expected_bootstrap={p.pn for p in owner_pages.get(1,[])}
+        expected_bootstrap={p.pn for p in owner_pages.get(table_owner,[])}
         special["bootstrap_exact"] = int(bool(bootstrap) and bootstrap==expected_bootstrap)
         special["bootstrap_free_conflicts"]=len(bootstrap&allocation.free_pages)
     plane_report={}
@@ -312,15 +385,20 @@ def run_audit(data,pages,names,schemas,c7=None):
                           for pn,p in pages.items()),
                       "plane6_long_kind20":sum(pn in pages and pages[pn].kind==20 for pn in planes[6])}
         if c7:plane_report["eighth_plane_unique_zero_candidates"]=last_plane_zero_candidates(data,allocation,c7)
-    missing={owner for owner in owner_pages if owner>=3 and (owner not in names or not schemas.get(owner))}
+    missing={owner for owner in owner_pages if owner not in (table_owner,column_owner) and (owner not in names or not schemas.get(owner))}
     return {"system_catalogs":catalog_counts,"missing_owner_count":len(missing),
             "missing_owners_with_schema_hypothesis":len(missing&derived.keys()),
             "index_header_count":len(headers),"cross_checks":link_checks,
-            "index_maps":audit_maps(index_records,pages,expected,index=True),
+            "index_maps":{**audit_maps(index_records,pages,expected,index=True),
+                          "field_pair_discovered":bitmap_fields is not None},
             "table_maps":table_maps,"forwarding":forward_counts,
             "native_free_page_map_decoded":allocation is not None,
             "allocation": {"free_pages":len(allocation.free_pages) if allocation else 0,
                            "regional_maps":len(allocation.map_pages) if allocation else 0,
+                           "regional_geometry_candidates":allocation.candidate_layouts if allocation else 0,
+                           "regional_stride":allocation.stride if allocation else None,
+                           "discovered_table_owner":table_owner if allocation else None,
+                           "discovered_column_owner":column_owner if allocation else None,
                            "stale_row_headers":stale_rows,"stale_index_headers":stale_indexes,
                            "unclassified_headers":unclassified,
                            "metadata_headers":{f"{typ}:{marker}":count for (typ,marker),count in metadata.items()},
@@ -339,5 +417,4 @@ if __name__=="__main__":
     c7=rowpage11.load_c7(args.calibration_json)
     rowpage11.learn_flip(data);rowpage11.learn_d_hints(data,c7)
     pages={p.pn:p for p in page11.iter_pages(data,c7=c7)}
-    print(json.dumps(run_audit(data,pages,schema11.load_names(data,c7,pages=pages.values()),
-                              schema11.load_schema(data,c7,pages=pages.values()),c7),sort_keys=True))
+    print(json.dumps(run_audit(data,pages,None,None,c7),sort_keys=True))
