@@ -135,7 +135,7 @@ def _definitions(db, custom, indexes, id_indexes, collations=None):
     source = tables(db)
     require(source, "snapshot contains no tables")
     if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (REPORT,)).fetchone():
-        require(not check_native_report(db, source), "source has unverified catalog counts")
+        require(not check_native_report(db, source, exact=True), "source has unverified catalog counts")
     if custom is not None:
         require(set(custom) == set(source), "explicit schemas must cover exactly the data tables")
     schemas = dict(catalog.SYSTEM)
@@ -514,7 +514,7 @@ def _compare(db, path, data, c7, schemas, counts):
     with closing(open_sqlite_readonly(path)) as out:
         require(out.execute("PRAGMA integrity_check").fetchone() == ("ok",)
                 and tables(db) == tables(out), "reopened SQLite integrity or schema mismatch")
-        require(not check_native_report(out,tables(out)), "incomplete catalog counts on readback")
+        require(not check_native_report(out,tables(out),exact=True), "incomplete catalog counts on readback")
         for name,count in counts.items():
             cols = schemas[name]
             expected = Counter(_rows(db,name,cols))

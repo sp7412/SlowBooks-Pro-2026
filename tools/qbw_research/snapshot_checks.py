@@ -60,7 +60,7 @@ def forwarding(db):
     return report
 
 
-def check_native_report(db, names):
+def check_native_report(db, names, *, exact=False):
     fields = {r[1] for r in db.execute(f"PRAGMA table_info({quote(REPORT)})")}
     required = {"table_name", "exported", "failed", "catalog_rows", "long_incomplete"}
     if not required <= fields:
@@ -103,8 +103,79 @@ def check_native_report(db, names):
             actual = db.execute(f"SELECT count(*) FROM {quote(name)}").fetchone()[0]
             if actual != count:
                 raise VerificationError("native decoder row count differs")
-        elif count != 0:
+        elif exact or count != 0:
             raise VerificationError("native decoder reports missing table")
     if not names.keys() <= seen:
         raise VerificationError("native decoder report does not cover all tables")
     return unknown_catalog_counts
+
+
+# Only publish documented numeric counters, never source-supplied labels.
+ALLOCATION_KEYS = frozenset("""
+verified_layout free_pages discovered_catalog_owners typed_catalog_counts
+complete_catalog_map_pairs category_checks layout_candidates map_stride
+map_offset map_base_delta map_lsb_first synthetic_fixture native_candidate
+provenance_unknown compatibility_verified
+""".split())
+
+
+def fixture_metrics(db):
+    report = metrics(db, "_allocation_report")
+    if report.keys() - ALLOCATION_KEYS or report.get("compatibility_verified", 0):
+        raise VerificationError("unexpected allocation evidence")
+    if any(
+        report.get(k, 0) not in (0, 1)
+        for k in (
+            "native_candidate",
+            "synthetic_fixture",
+            "provenance_unknown",
+            "map_lsb_first",
+        )
+    ):
+        raise VerificationError("invalid allocation flags")
+    if report.get("native_candidate") and report.get("synthetic_fixture"):
+        raise VerificationError("contradictory source classifications")
+    return report
+
+
+class RecordDifference(VerificationError):
+    def __init__(self, missing, additional, affected):
+        super().__init__("decoded record multiset mismatch")
+        self.summary = dict(
+            record_multiset_match=False,
+            native_compatible=False,
+            missing_records=missing,
+            additional_records=additional,
+            differing_tables=affected,
+        )
+
+
+def compare_multisets(source, decoded, names, normalize):
+    """Count substitutions as one removal and one addition without guessing identities."""
+    from collections import Counter
+
+    missing = additional = affected = total = cells = 0
+    for name, fields in names.items():
+        convert = normalize(fields)
+        query = f"SELECT * FROM {quote(name)}"
+        delta = Counter(map(convert, source.execute(query)))
+        count = delta.total()
+        total += count
+        cells += count * len(fields)
+        delta.subtract(map(convert, decoded.execute(query)))
+        lost = sum(n for n in delta.values() if n > 0)
+        added = -sum(n for n in delta.values() if n < 0)
+        missing += lost
+        additional += added
+        affected += int(bool(lost or added))
+        del delta
+    if affected:
+        raise RecordDifference(missing, additional, affected)
+    return dict(
+        records=total,
+        cells=cells,
+        record_multiset_match=True,
+        missing_records=0,
+        additional_records=0,
+        differing_tables=0,
+    )

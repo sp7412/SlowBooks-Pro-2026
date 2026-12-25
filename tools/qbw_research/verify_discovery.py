@@ -6,7 +6,6 @@ writer. It does not prove native QuickBooks interoperability. Only use it on
 known synthetic research fixtures. No source rows or calibration are printed.
 """
 import argparse
-from collections import Counter
 from contextlib import closing
 import hashlib
 import json
@@ -15,8 +14,8 @@ import sqlite3
 
 from qbsynth.fileio import open_sqlite_readonly
 from qbsynth.qbw.schema import classify
-from verified_export import canonical, quote, tables
-from snapshot_checks import forwarding, metrics as read_metrics, check_native_report, VerificationError
+from verified_export import canonical, tables
+from snapshot_checks import forwarding, fixture_metrics, compare_multisets, RecordDifference, check_native_report, VerificationError
 
 
 def digest(path):
@@ -49,33 +48,22 @@ def verify(source, decoded, *, fixture_path=None, manifest=None):
         names=tables(a)
         if not names or tables(b)!=names:
             raise VerificationError("table or column mismatch")
-        metrics=read_metrics(b,"_allocation_report")
+        metrics=fixture_metrics(b)
         if not provenance and metrics.get("synthetic_fixture")!=1:
             raise VerificationError("unlabeled fixtures require their external provenance")
         if provenance and metrics.get("native_candidate")!=1 and metrics.get("synthetic_fixture")!=1:
             raise VerificationError("reader did not recognize native-style layout")
         if metrics.get("verified_layout")!=1:
             raise VerificationError("no validated allocation layout")
-        if check_native_report(b,names):
+        if check_native_report(b,names,exact=True):
             raise VerificationError("missing catalog counts")
-        observed=dict(b.execute("SELECT table_name,exported FROM _export_report"))
-        if set(observed)!=set(names):
-            raise VerificationError("report does not cover every source table")
         forwarding(b)
-        total=0;cells=0
-        for name,fields in names.items():
+        def normalize(fields):
             cols=[classify(field) for field in fields]
-            def values(db):
-                return Counter(tuple(canonical(c,v) for c,v in zip(cols,row,strict=True))
-                               for row in db.execute(f'SELECT * FROM {quote(name)}'))
-            x,y=values(a),values(b)
-            if x!=y or sum(y.values())!=observed[name]:
-                # Do not print actual source records on mismatch.
-                raise VerificationError("decoded record multiset mismatch")
-            n=sum(x.values()); total+=n; cells+=n*len(cols)
+            return lambda row: tuple(canonical(c,v) for c,v in zip(cols,row,strict=True))
+        counts=compare_multisets(a,b,names,normalize)
         return {"format":"research fixture (external provenance)" if provenance else "declared research fixture",
-                "native_compatible":False,"tables":len(names),"records":total,"cells":cells,
-                "record_multiset_match":True,"allocation_report":metrics}
+                "native_compatible":False,"tables":len(names),**counts,"allocation_report":metrics}
 
 
 def main():
@@ -96,7 +84,11 @@ def main():
         result=verify(args.source_sqlite,args.decoded_sqlite,fixture_path=args.fixture,manifest=manifest)
         if source_hash!=digest(args.source_sqlite):
             raise VerificationError("source SQLite changed during verification")
-    except (OSError,sqlite3.Error,ValueError,TypeError) as exc:
+    except RecordDifference as exc:
+        print(json.dumps(exc.summary,sort_keys=True))
+        parser.exit(1)
+    except (OSError,sqlite3.Error,ValueError,TypeError,OverflowError) as exc:
+        print(json.dumps({"verification_failed":True,"native_compatible":False}))
         parser.exit(1,f"Verification refused ({type(exc).__name__}): structural or value mismatch.\n")
     print(json.dumps(result,sort_keys=True))
 

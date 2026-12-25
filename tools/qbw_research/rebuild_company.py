@@ -58,7 +58,7 @@ def _user_schema(image):
 def _match_records(db, image, schemas):
     """Compare the ordinary reader's export with a separate typed catalog walk."""
     expected = {name:[c["name"] for c in fields] for name,fields in schemas.items()}
-    require(tables(db) == expected and not check_native_report(db,expected),
+    require(tables(db) == expected and not check_native_report(db,expected,exact=True),
             "reader reported missing data or incorrect schema")
     for tid, name in image.ds.names.items():
         if name in image.systems:

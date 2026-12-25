@@ -90,6 +90,8 @@ class Diagnostics(unittest.TestCase):
     def test_contradictions(self):
         names = {"a": ["id"], "b": ["id"]}
         self.assertEqual(check_native_report(self.db, names), 0)
+        with self.assertRaises(VerificationError):
+            check_native_report(self.db, {"a": ["id"]}, exact=True)
         for sql in (
             "UPDATE _export_report SET table_id=1",
             "UPDATE _export_report SET long_incomplete=NULL",
@@ -115,3 +117,51 @@ class Diagnostics(unittest.TestCase):
         self.db.execute("INSERT INTO _allocation_report VALUES('free_pages',-1)")
         with self.assertRaises(VerificationError):
             metrics(self.db, "_allocation_report")
+
+
+class AggregateComparison(unittest.TestCase):
+    def test_duplicate_changes_are_aggregated(self):
+        from snapshot_checks import RecordDifference, compare_multisets
+
+        a, b = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+        for db in (a, b):
+            self.addCleanup(db.close)
+            db.executescript("""
+                CREATE TABLE a(id);
+                INSERT INTO a VALUES(NULL),(NULL),(X'FF');
+                CREATE TABLE b(id);
+                INSERT INTO b VALUES('private');
+            """)
+        names = {"a": ["id"], "b": ["id"]}
+        self.assertEqual(
+            compare_multisets(a, b, names, lambda fields: tuple)["records"], 4
+        )
+        b.executescript("DELETE FROM a WHERE rowid=1; UPDATE b SET id='changed';")
+        with self.assertRaises(RecordDifference) as caught:
+            compare_multisets(a, b, names, lambda fields: tuple)
+        self.assertEqual(
+            caught.exception.summary,
+            dict(
+                record_multiset_match=False,
+                native_compatible=False,
+                missing_records=2,
+                additional_records=1,
+                differing_tables=2,
+            ),
+        )
+
+    def test_no_untrusted_labels_or_conflicting_flags(self):
+        from snapshot_checks import fixture_metrics
+
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE _allocation_report(metric,count);
+            INSERT INTO _allocation_report VALUES('synthetic_fixture',1);
+        """)
+        self.assertEqual(fixture_metrics(db), {"synthetic_fixture": 1})
+        for key in ("private", "native_candidate", "compatibility_verified"):
+            db.execute("INSERT INTO _allocation_report VALUES(?,1)", (key,))
+            with self.assertRaises(VerificationError):
+                fixture_metrics(db)
+            db.execute("DELETE FROM _allocation_report WHERE metric=?", (key,))
