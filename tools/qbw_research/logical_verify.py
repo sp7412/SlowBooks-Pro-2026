@@ -277,8 +277,13 @@ def verify(db, schemas, specs, created_at, plan):
         logical_long_values_checked=0,
         logical_pages_checked=len(pages) + 1,
         logical_catalog_rows_checked=0,
+        logical_foreign_values_checked=0,
     )
     system = {name: [] for name in catalog.SYSTEM}
+    # Collect distinct values only for referenced keys. Tables may reference
+    # themselves or a parent that occurs later in the catalog.
+    parents = {(s.foreign.table, s.foreign.index): set() for s in specs if s.foreign}
+    children = {key: set() for key in parents}
     for name, fields in schemas.items():
         tid = ids[name]
         chunks = {}
@@ -347,8 +352,33 @@ def verify(db, schemas, specs, created_at, plan):
                 ),
                 "index statistics mismatch",
             )
+            key = (spec.table, spec.index)
+            if spec.foreign or key in parents:
+                if spec.foreign:
+                    key = (spec.foreign.table, spec.foreign.index)
+                for _, _, values in entries:
+                    if None in values:
+                        require(spec.foreign is not None, "null referenced parent key")
+                        continue
+                    normalized = tuple(
+                        (
+                            bytes(spec.collations[i][ch] for ch in v)
+                            if i in spec.collations
+                            else v
+                        )
+                        for i, v in enumerate(values)
+                    )
+                    if spec.foreign:
+                        children[key].add(normalized)
+                        stats["logical_foreign_values_checked"] += 1
+                    else:
+                        parents[key].add(normalized)
             stats["logical_indexes_checked"] += 1
             stats["logical_index_entries_checked"] += result["row_count"]
+    require(
+        all(values <= parents[k] for k, values in children.items()),
+        "unresolved logical foreign key",
+    )
     catalog.validate_records(
         system, schemas, specs, counts, main, extra, trees, len(pages) + 1, created_at
     )

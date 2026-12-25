@@ -44,6 +44,7 @@ class LogicalTests(unittest.TestCase):
             ctx.prec = 5
             stats = self.check()
         self.assertEqual(stats["logical_rows_checked"], 320)
+        self.assertEqual(stats["logical_foreign_values_checked"], 575)
         self.assertEqual(stats["logical_cells_checked"], 1440)
         self.assertEqual(stats["logical_indexes_checked"], len(self.trees))
         self.assertEqual(stats["logical_long_values_checked"], 2)
@@ -60,6 +61,14 @@ class LogicalTests(unittest.TestCase):
         tree.pages[tree.root] = self.pages[tree.root] = bytes(damaged)
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_coherent_but_orphaned_rows_and_trees(self):
+        # The schema was checked before this edit. Rebuilding consistent trees
+        # must not conceal a changed link from the separate logical audit.
+        self.db.execute("UPDATE entries SET customer_id=999 WHERE entry_id=1")
+        plan = writer._plan(self.db, self.schemas, self.specs, self.created)
+        with self.assertRaisesRegex(ValueError, "unresolved logical foreign key"):
+            verify(self.db, self.schemas, self.specs, self.created, plan)
 
     def test_wrong_index_statistics(self):
         key = next(iter(self.trees))
