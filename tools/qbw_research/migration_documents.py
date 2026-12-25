@@ -231,6 +231,8 @@ def check(records, accounts, journals, links):
         settled[a] += cents
         settled[b] += cents
 
+    controls = {}
+    open_by_account = Counter()
     counts = dict.fromkeys(COUNTS, 0)
     buckets = defaultdict(lambda: [0] * 5)
     counts["service_items"] = len(items)
@@ -263,6 +265,8 @@ def check(records, accounts, journals, links):
             chart[control["source_account_id"]] == account_type
             and (_cents(control["debit"]) - _cents(control["credit"])) == sign * total
         )
+        controls[key] = control["source_account_id"]
+        open_by_account[controls[key]] += sign * d["open"]
         seen = set()
         for line in d["details"]:
             target = line["target"]
@@ -289,6 +293,20 @@ def check(records, accounts, journals, links):
         else:
             _require(d["open"] == 0 and seen == {d["control"]} and len(lines) == 2)
             counts["payments"] += 1
+
+    # Receivables and payables can each span several accounts. Netting them
+    # together can conceal a payment applied against the wrong control.
+    for link in links:
+        _require(controls[link["transaction_id"]] == controls[link["payment_id"]])
+    ledger = Counter()
+    for journal in journals:
+        for line in journal["lines"]:
+            account = line["source_account_id"]
+            if chart[account] in ("Accounts Receivable", "Accounts Payable"):
+                ledger[account] += _cents(line["debit"]) - _cents(line["credit"])
+    for account in ledger.keys() | open_by_account.keys():
+        _require(ledger[account] == open_by_account[account])
+
     for key, p in parties.items():
         _require(p["role"] in ("customer", "vendor") and type(p["balance"]) is int)
         counts[p["role"] + "s"] += 1

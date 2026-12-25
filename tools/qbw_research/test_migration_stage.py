@@ -479,6 +479,86 @@ class Documents(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db:
             self.assertFalse(db.execute("SELECT 1 FROM records").fetchall())
 
+    def test_reject_cross_account_application_even_when_aggregate_matches(self):
+        plan, links = invoice_projection()
+        plan["accounts"].append(
+            dict(
+                source_account_id=4,
+                parent_source_id=None,
+                source_type="Accounts Receivable",
+            )
+        )
+        plan["journals"][1]["lines"][1]["source_account_id"] = 4
+        plan["subledgers"]["document"][1]["details"][0]["account"] = 4
+        # Together these two accounts still have the expected $1.25 debit.
+        # The actual invoice control has $2.50 and the other a $1.25 credit.
+        with self.assertRaises(ValueError):
+            stage.create(
+                self.path,
+                plan,
+                "e" * 64,
+                {1: -250, 2: 250, 3: -125, 4: 125},
+                links,
+                profile="sa17-register",
+            )
+        self.assertFalse(self.path.exists())
+
+    def test_reject_control_balance_outside_aging(self):
+        plan, links = invoice_projection()
+        plan["journals"].append(
+            dict(
+                source_transaction_id=3,
+                source_kind="General Journal",
+                date="2025-02-02",
+                reference="G",
+                lines=[
+                    dict(source_target_id=31, source_account_id=1, debit=1, credit=0),
+                    dict(source_target_id=32, source_account_id=2, debit=0, credit=1),
+                ],
+            )
+        )
+        plan["posting_lines"] += 2
+        # The journal balances but its extra dollar has no open document.
+        with self.assertRaises(ValueError):
+            stage.create(
+                self.path,
+                plan,
+                "e" * 64,
+                {1: -225, 2: 350, 3: -125},
+                links,
+                profile="sa17-register",
+            )
+        self.assertFalse(self.path.exists())
+
+    def test_bill_and_check_reconcile_to_credit_balance(self):
+        plan, links = invoice_projection()
+        plan["accounts"][0]["source_type"] = "Accounts Payable"
+        plan["accounts"][1]["source_type"] = "Expense"
+        sub = plan["subledgers"]
+        sub["party"][0].update(role="vendor", balance=-125)
+        sub["item"] = []
+        sub["document"][0]["details"][0].update(
+            role="Account", item=None, quantity=None, rate=None
+        )
+        for edge in links[0]["source_edges"]:
+            edge["link_type"] = 6
+        for journal, doc, kind in zip(
+            plan["journals"], sub["document"], ("Bill", "Bill Pmt -Check")
+        ):
+            journal["source_kind"] = doc["kind"] = kind
+            for line in journal["lines"]:
+                line["debit"], line["credit"] = line["credit"], line["debit"]
+        report = stage.create(
+            self.path,
+            plan,
+            "e" * 64,
+            {1: 125, 2: -250, 3: 125},
+            links,
+            profile="sa17-register",
+        )
+        self.assertEqual(report["subledgers"]["open_bills"], 1)
+        self.assertEqual(stage.review(self.path)["state"], "staged")
+
     def test_reject_mismatches(self):
         cases = [
             ("party", "balance", -125),

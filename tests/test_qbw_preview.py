@@ -48,6 +48,14 @@ def test_sidecar_aggregate_only_and_exclusive(tmp_path, monkeypatch):
         "postable": False,
         "native_compatible": False,
     }
+    # Each case still adds up to the declared record total.
+    for change in (
+        {"accounts": [], "posting_lines": 6, "journals": [{"lines": [{}] * 6}]},
+        {"journals": [{"lines": []}, {"lines": [{}]}], "posting_lines": 1},
+        {"application_links_requiring_mapping": True},
+    ):
+        with pytest.raises(ValueError, match="counts differ"):
+            summarize("7" * 64, verified, {**staged, **change})
     report = summarize("7" * 64, verified, staged)
     assert report["unmapped_records"] == 3
     target = tmp_path / "preview.json"

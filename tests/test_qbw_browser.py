@@ -59,6 +59,13 @@ def test_preview_never_uploads_or_enables_posting(browser, client, monkeypatch):
         attach()
         stage = page.locator("#qbw-stage")
         sync.expect(stage).to_contain_text("Unverified local report")
+        sync.expect(stage).to_contain_text("cannot verify journal balances")
+        claims.update(journals=0, posting_lines=3)
+        attach()
+        sync.expect(stage).to_contain_text("No records checked")
+        claims.update(journals=1, posting_lines=2)
+        attach()
+        sync.expect(stage).to_contain_text("Unverified local report")
         page.get_by_role("button", name="Run Books Check").click()
         sync.expect(page.locator("#qbw-books")).to_contain_text("Accrual through")
         with page.expect_download() as download:

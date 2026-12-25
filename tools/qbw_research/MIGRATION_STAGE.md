@@ -95,7 +95,10 @@ run the new checks.
   ambiguous line types and foreign currency stop this projection.
 - Recompute settlements on both ends of each positive application. Require
   matching document and payment kinds, party identity and both control
-  postings. Unapplied payments or contradictory paid flags fail. An open
+  postings in the same control account. Reconcile open documents separately
+  to each receivables and payables account across all journals. A general
+  journal adjustment that leaves a balance outside the document projection
+  stops staging. Unapplied payments or contradictory paid flags fail. An open
   invoice or bill needs a due date. Compute current, 1–30, 31–60, 61–90 and
   over-90-day buckets as of the last posting date. Compare the result by
   party with the reader's due-date aging report and signed stored balances.

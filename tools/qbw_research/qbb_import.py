@@ -6,7 +6,7 @@ See QBB_IMPORT.md for evidence, limits and the distinction from restoration.
 
 import argparse
 from array import array
-from contextlib import closing
+from contextlib import ExitStack, closing
 import io
 import mmap
 import sqlite3
@@ -249,6 +249,10 @@ def _bundle(archive, path, source_digest):
                 with db.blobopen("entries", "raw", i) as blob:
                     for part in archive.blocks(i):
                         blob.write(part)
+
+
+def _verify_bundle(archive, path, source_digest):
+    """Reopen the candidate after review and compare it to the source streams."""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
         require(db.execute("SELECT * FROM manifest").fetchall() == [(1, source_digest)])
@@ -287,9 +291,11 @@ def company(source, *, destination=None, bundle=None, limit=LIMIT):
         require(size >= 512)
         staged = Path(d) / "company.qbw"
         private = Path(d) / "backup.sqlite"
-        with copy.open("rb") as src, mmap.mmap(
-            src.fileno(), 0, access=mmap.ACCESS_READ
-        ) as raw:
+        with ExitStack() as snapshot_files:
+            src = snapshot_files.enter_context(copy.open("rb"))
+            raw = snapshot_files.enter_context(
+                mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ)
+            )
             archive = Container(raw, limit=limit, eager=False)
             require(archive.streams[HEADER].startswith(PREFIX))
             with os.fdopen(
@@ -315,12 +321,24 @@ def company(source, *, destination=None, bundle=None, limit=LIMIT):
                 native_compatible=False,
                 postable=False,
             )
-            del archive
-        with staged.open("rb") as f:
-            require(hashlib.file_digest(f, "sha256").digest() == digest)
-        yield staged, report
-        with staged.open("rb") as f:
-            require(hashlib.file_digest(f, "sha256").digest() == digest)
+            if bundle is None:
+                del archive
+                snapshot_files.close()
+            else:
+                sizes = [archive.entries[i][-1] for i in archive.chains]
+                report["bundle"] = dict(
+                    directory_entries=len(archive.entries),
+                    streams=len(sizes),
+                    empty_streams=sizes.count(0),
+                    logical_bytes=sum(sizes),
+                )
+            with staged.open("rb") as f:
+                require(hashlib.file_digest(f, "sha256").digest() == digest)
+            yield staged, report
+            with staged.open("rb") as f:
+                require(hashlib.file_digest(f, "sha256").digest() == digest)
+            if bundle is not None:
+                _verify_bundle(archive, private, source_digest)
 
         if destination is not None:
             os.link(staged, destination)

@@ -1142,12 +1142,12 @@ const QBWPreview = {
                 <input type="file" id="qbw-file" accept=".qbw" onchange="QBWPreview.inspect(this)">
             </label></p>
             <p id="qbw-header" role="status"></p>
-            <label>Optional offline staging report
+            <label>Optional offline staging report (.json, up to 8 KiB)
                 <input type="file" id="qbw-report" accept=".json" disabled onchange="QBWPreview.attach(this)">
             </label>
             <p id="qbw-stage" role="status">No records checked. The offline decoder and generator are required for staging.</p>
             <h4>Export readiness</h4>
-            <p>No verified output profile is available. Run Books Check separately for the open company.</p>
+            <p>Books Check reviews the open SlowBooks company only. It does not compare the company with the selected file.</p>
             <button type="button" class="btn btn-secondary" onclick="QBWPreview.check(this)">Run Books Check</button>
             <p id="qbw-books" role="status"></p>
             <button type="button" class="btn btn-secondary" id="qbw-save" onclick="QBWPreview.save(this)">Download preview report</button>
@@ -1184,6 +1184,12 @@ const QBWPreview = {
         return { status, pages, words, versionSeen };
     },
 
+    // Header, staging and Books Check can finish independently.
+    busy(root, label, pending) {
+        label.setAttribute('aria-busy', String(pending));
+        root.querySelector('#qbw-save').disabled = !!root.querySelector('[aria-busy="true"]');
+    },
+
     async inspect(input) {
         const root = input.closest('section');
         const file = input.files[0];
@@ -1191,14 +1197,18 @@ const QBWPreview = {
         attachment.value = '';
         attachment.disabled = true;
         root.headerResult = root.stageResult = null;
-        root.querySelector('#qbw-stage').textContent = 'No records checked. Mapping and duplicate checks require an offline report.';
+        const stage = root.querySelector('#qbw-stage');
+        stage.textContent = 'No records checked. Select a matching offline report to review staging counts.';
+        this.busy(root, stage, false);
         const label = root.querySelector('#qbw-header');
-        label.textContent = 'Reading header…';
         if (!file || !/\.qbw$/i.test(file.name) || file.size < 4096 ||
             file.size % 4096 || file.size > 64 * 1024 * 1024) {
             label.textContent = 'Choose a .qbw file with complete 4 KiB pages, up to 64 MiB.';
+            this.busy(root, label, false);
             return;
         }
+        this.busy(root, label, true);
+        label.textContent = 'Reading header…';
         try {
             const h = this.header(await file.slice(0, 4096).arrayBuffer(), file.size);
             if (input.files[0] !== file) return;
@@ -1212,6 +1222,8 @@ const QBWPreview = {
             }
         } catch {
             if (input.files[0] === file) label.textContent = 'Cannot read this file.';
+        } finally {
+            if (input.files[0] === file) this.busy(root, label, false);
         }
     },
 
@@ -1222,9 +1234,15 @@ const QBWPreview = {
         const current = () => company.files[0] === file && input.files[0] === report;
         const label = root.querySelector('#qbw-stage');
         root.stageResult = null;
-        label.textContent = 'Matching report…';
+        this.busy(root, label, true);
         try {
-            if (!root.headerResult?.versionSeen || !report || report.size > 8192) throw Error();
+            if (!report || report.size > 8192) {
+                label.textContent = report ? 'Choose a report up to 8 KiB. No records checked.'
+                    : 'No report selected. No records checked.';
+                return;
+            }
+            label.textContent = 'Matching report…';
+            if (!root.headerResult?.versionSeen) throw Error();
             const data = JSON.parse(await report.text());
             const fields = ['tables', 'records', 'accounts', 'journals', 'posting_lines',
                 'application_links', 'unmapped_records'];
@@ -1233,6 +1251,8 @@ const QBWPreview = {
                 fields.some(k => !Number.isSafeInteger(data[k]) || data[k] < 0) ||
                 !data.tables || data.unmapped_records > data.records ||
                 data.application_links > data.unmapped_records ||
+                data.journals > data.posting_lines ||
+                (data.posting_lines > 0 && (!data.accounts || !data.journals)) ||
                 data.accounts * 2 + data.journals + data.posting_lines + data.unmapped_records !== data.records) throw Error();
             const bytes = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
             const hex = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
@@ -1240,10 +1260,12 @@ const QBWPreview = {
             if (!current()) return;
             root.stageResult = Object.fromEntries(fields.map(k => [k, data[k]]));
             label.textContent = `Unverified local report for these bytes. The report claims a match for ${data.records} records across ${data.tables} tables. `
-                + `Staged ${data.accounts} accounts, ${data.journals} balanced journals and ${data.posting_lines} lines with source IDs checked for duplicates. `
+                + `Reported counts include ${data.accounts} accounts, ${data.journals} journals and ${data.posting_lines} posting lines. The browser cannot verify journal balances. `
                 + `${data.unmapped_records} records still need mapping, including ${data.application_links} application links. No destination duplicates checked.`;
         } catch {
-            if (current()) label.textContent = 'Missing, invalid or mismatched report. No records checked.';
+            if (current()) label.textContent = 'Invalid or mismatched report. No records checked.';
+        } finally {
+            if (current()) this.busy(root, label, false);
         }
     },
 
@@ -1252,6 +1274,7 @@ const QBWPreview = {
         const label = root.querySelector('#qbw-books');
         button.disabled = true;
         root.checkResult = null;
+        this.busy(root, label, true);
         label.textContent = 'Checking current books…';
         try {
             const data = await API.get('/reports/books-check');
@@ -1267,6 +1290,7 @@ const QBWPreview = {
             label.textContent = 'Books Check unavailable. No export authorized.';
         } finally {
             button.disabled = false;
+            this.busy(root, label, false);
         }
     },
 

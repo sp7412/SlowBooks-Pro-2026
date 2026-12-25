@@ -1,7 +1,8 @@
 """Offline tests only. Neither a live company nor COM are used."""
 
-from datetime import date
 from dataclasses import replace
+from datetime import date
+from decimal import localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -179,6 +180,53 @@ class ExportTests(unittest.TestCase):
                 sdk._transfer(fake.call, SAMPLE, lambda _: "POST")
             self.assertEqual(len(fake.added), 1)
 
+    def test_readback_is_exact_under_low_decimal_precision(self):
+        # The debit must stay 12.32, even if 12.32 * 100 would round to 1230.
+        with localcontext() as ctx:
+            ctx.prec = 3
+            self.assertEqual(
+                sdk._transfer(self.fake.call, SAMPLE, lambda _: "POST"), "TX-1"
+            )
+
+        journal = replace(
+            SAMPLE,
+            lines=(
+                ("Debit", "100-ABC", 1230),
+                ("Credit", "200-ABC", 615),
+                ("Credit", "200-ABC", 615),
+            ),
+        )
+        changed = ROW.replace("12.32", "12.31").replace("6.16", "6.15")
+        msg = ET.fromstring(f"<JournalEntryQueryRs>{changed}</JournalEntryQueryRs>")
+        with localcontext() as ctx:
+            ctx.prec = 3
+            with self.assertRaisesRegex(sdk.ValidationError, "split mismatch"):
+                sdk._verify(msg, journal, "TX-1")
+
+    def test_readback_allows_whole_units_and_tenths(self):
+        journal = replace(
+            SAMPLE,
+            lines=(
+                ("Debit", "100-ABC", 1230),
+                ("Credit", "200-ABC", 600),
+                ("Credit", "200-ABC", 630),
+            ),
+        )
+        row = (
+            ROW.replace("12.32", "12.3").replace("6.16", "6", 1).replace("6.16", "6.30")
+        )
+        msg = ET.fromstring(f"<JournalEntryQueryRs>{row}</JournalEntryQueryRs>")
+        self.assertEqual(sdk._verify(msg, journal), "TX-1")
+
+    def test_recheck_accounts_after_operator_review(self):
+        def confirm(prompt):
+            self.fake.active = "false"
+            return "POST 2"
+
+        with self.assertRaisesRegex(sdk.ValidationError, "inactive target"):
+            sdk._transfer_batch(self.fake.call, BATCH, confirm)
+        self.assertEqual(self.fake.added, [])
+
     def test_response_envelope(self):
         for bad in (
             "<!DOCTYPE QBXML><QBXML/>",
@@ -270,7 +318,7 @@ class ExportTests(unittest.TestCase):
         result = self._publish("ok", BATCH)
         self.assertEqual((result["journals"], result["splits"]), (2, 6))
         self.assertEqual(self.fake.reads, 4)
-        self.assertEqual(self.fake.calls.count("AccountQueryRq"), 2)
+        self.assertEqual(self.fake.calls.count("AccountQueryRq"), 4)
         self.assertEqual(len(self.fake.added), 2)
 
     def test_batch_preflight_all_refs_before_any_write(self):

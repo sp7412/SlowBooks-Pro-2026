@@ -36,7 +36,10 @@ def summarize(digest, verified, plan):
     lines = plan["posting_lines"]
     links = plan["application_links_requiring_mapping"]
     if (
-        links > unmapped
+        any(type(n) is not int or n < 0 for n in (lines, links, unmapped))
+        or links > unmapped
+        or (lines and not accounts)
+        or any(not j["lines"] for j in plan["journals"])
         or links != plan["unmapped_tables"].get("abmc_transaction_link")
         or lines != sum(len(j["lines"]) for j in plan["journals"])
         # Each staged account has both a user and a balance record.

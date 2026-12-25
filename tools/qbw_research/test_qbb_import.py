@@ -190,6 +190,46 @@ class Containers(unittest.TestCase):
             qbb.inspect(self.source, bundle=private)
         self.assertFalse(private.exists())
 
+    def test_bundle_rechecked_after_reader_returns(self):
+        self.source.write_bytes(wrap(image(), nested=b"original"))
+        bundle = self.source.with_suffix(".qbb.sqlite")
+        with self.assertRaises(qbb.BackupError):
+            with qbb.company(self.source, bundle=bundle) as (path, _):
+                staged = path.with_name("backup.sqlite")
+                with closing(sqlite3.connect(staged)) as db, db:
+                    db.execute("UPDATE entries SET raw=? WHERE id=4", (b"altered!",))
+        self.assertFalse(bundle.exists())
+        self.assertFalse(staged.exists())
+
+    def test_bundle_inventory_counts_logical_bytes_without_padding(self):
+        for sector in (512, 4096):
+            for size in (0, 4095, 4096, qbb.BLOCK + 1):
+                with self.subTest(sector=sector, size=size):
+                    company = zlib.compress(image())
+                    header = qbb.PREFIX + b"Version=1;"
+                    self.source.write_bytes(
+                        wrap(
+                            image(),
+                            sector=sector,
+                            compressed=company,
+                            compression=header,
+                            nested=bytes(size),
+                        )
+                    )
+                    bundle = self.source.with_name(f"{sector}-{size}.qbb.sqlite")
+                    self.assertNotIn("bundle", qbb.inspect(self.source))
+                    report = qbb.inspect(self.source, bundle=bundle)
+                    self.assertEqual(
+                        report["bundle"],
+                        {
+                            "directory_entries": 6,
+                            "streams": 4,
+                            "empty_streams": 1 + int(size == 0),
+                            "logical_bytes": len(header) + len(company) + size,
+                        },
+                    )
+                    bundle.unlink()
+
     def test_split_zlib_boundary_and_cap(self):
         import io
 

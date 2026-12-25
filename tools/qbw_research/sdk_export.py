@@ -316,9 +316,11 @@ def _verify(msg, journal, txn=None):
             re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,2})?", amount), "inexact SDK amount"
         )
         side = "Debit" if line.tag == "JournalDebitLine" else "Credit"
-        observed[
-            side, _text(_one(line, "AccountRef"), "ListID"), int(Decimal(amount) * 100)
-        ] += 1
+        # Parse the validated digits directly so ambient Decimal precision
+        # cannot round a one-cent mismatch away during readback.
+        whole, _, fraction = amount.partition(".")
+        cents = int(whole) * 100 + int(fraction.ljust(2, "0"))
+        observed[side, _text(_one(line, "AccountRef"), "ListID"), cents] += 1
     require(observed == Counter(journal.lines), "SDK split mismatch")
     return got
 
@@ -338,6 +340,20 @@ def _absent(call, journal):
     _send(call, "JournalEntryQuery", [("RefNumber", journal.reference)], absent=True)
 
 
+def _check_targets(call, targets):
+    for target, kind in targets.items():
+        msg = _send(call, "AccountQuery", [("ListID", target)])
+        a = _one(msg, "AccountRet")
+        require(
+            len(msg) == 1
+            and _text(a, "ListID") == target
+            and _text(a, "IsActive").lower() in ("true", "1")
+            and _text(a, "AccountType") == kind
+            and a.find("SpecialAccountType") is None,
+            "unsupported or inactive target",
+        )
+
+
 def _transfer_batch(call, journals, confirm):
     count = len(journals)
     require(
@@ -350,17 +366,7 @@ def _transfer_batch(call, journals, confirm):
             require(
                 targets.setdefault(target, kind) == kind, "conflicting account mapping"
             )
-    for target, kind in targets.items():
-        msg = _send(call, "AccountQuery", [("ListID", target)])
-        a = _one(msg, "AccountRet")
-        require(
-            len(msg) == 1
-            and _text(a, "ListID") == target
-            and _text(a, "IsActive").lower() in ("true", "1")
-            and _text(a, "AccountType") == kind
-            and a.find("SpecialAccountType") is None,
-            "unsupported or inactive target",
-        )
+    _check_targets(call, targets)
     for journal in journals:
         _absent(call, journal)
     approval = "POST" if count == 1 else f"POST {count}"
@@ -371,6 +377,8 @@ def _transfer_batch(call, journals, confirm):
         == approval,
         "edit declined",
     )
+    # Review can take time. Recheck the entire map before the first write.
+    _check_targets(call, targets)
     ids = []
     for journal in journals:
         # Recheck after operator review and any preceding edits. No retries,
