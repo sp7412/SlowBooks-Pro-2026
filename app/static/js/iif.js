@@ -1147,7 +1147,7 @@ const QBWPreview = {
             </label>
             <p id="qbw-stage" role="status">No records checked. The offline decoder and generator are required for staging.</p>
             <h4>Export readiness</h4>
-            <p>No verified output profile is available. Check the open SlowBooks company's books separately.</p>
+            <p>No verified output profile is available. Run Books Check separately for the open company.</p>
             <button type="button" class="btn btn-secondary" onclick="QBWPreview.check(this)">Run Books Check</button>
             <p id="qbw-books" role="status"></p>
             <button type="button" class="btn btn-secondary" id="qbw-save" onclick="QBWPreview.save(this)">Download preview report</button>
@@ -1165,8 +1165,10 @@ const QBWPreview = {
             return { status: 'Tagged research container. Native preview unavailable.' };
         }
         const view = new DataView(bytes);
+        // Little-endian bytes of the observed SA11 signature (0xda7aba5e).
+        const signature = [0x5e, 0xba, 0x7a, 0xda];
         if (!text.includes('Sybase Inc., Copyright (c)20') ||
-            view.getUint32(16, true) !== 3 || view.getUint32(20, true) !== 0xda7aba5e) {
+            view.getUint32(16, true) !== 3 || signature.some((byte, i) => view.getUint8(20 + i) !== byte)) {
             return { status: 'Unrecognized database header.' };
         }
         if (view.getUint32(28, true) !== pages) return { status: 'Page count mismatch.' };
