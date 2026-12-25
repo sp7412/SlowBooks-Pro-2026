@@ -299,6 +299,7 @@ Production checklist: **[docs/release-checklist.md](docs/release-checklist.md)**
 | [docs/nonprofit-module.md](docs/nonprofit-module.md) | Nonprofit mode: funds, restrictions, functional expenses, donor documents |
 | [docs/contractor-mode.md](docs/contractor-mode.md) | Construction mode: contractor accounts, cost codes, the Sub vendor type, the report set |
 | [docs/accessibility.md](docs/accessibility.md) | WCAG 2.1 AA conformance, known gaps, how to report a barrier |
+| [docs/qbw-preview.md](docs/qbw-preview.md) | Fork-only, opt-in QBW research preview for synthetic files. Native posting and export remain disabled. |
 | [docs/migrate-from-quickbooks.md](docs/migrate-from-quickbooks.md) | QuickBooks Desktop (IIF) and QuickBooks Online (its Export data zip, no Intuit app) migration, sales receipts included |
 | [docs/state-withholding.md](docs/state-withholding.md) | State income-tax withholding tables and their sources |
 | [docs/setup-bank-feeds.md](docs/setup-bank-feeds.md) | SimpleFIN bank feeds |
