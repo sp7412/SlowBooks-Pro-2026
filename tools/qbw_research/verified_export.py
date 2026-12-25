@@ -18,6 +18,7 @@ from qbsynth.qbw.rows import enc_value
 from qbsynth.qbw.writer import write_qbw
 
 REPORT = "_export_report"
+DIAGNOSTIC_TABLES = (REPORT, "_forwarding_report", "_allocation_report")
 
 
 class VerificationError(ValueError):
@@ -32,7 +33,7 @@ def tables(db):
     return {
         name: [row[1] for row in db.execute(f"PRAGMA table_info({quote(name)})")]
         for (name,) in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name<>? ORDER BY rowid", (REPORT,)
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN (?,?,?) ORDER BY rowid", DIAGNOSTIC_TABLES
         )
     }
 
@@ -65,6 +66,10 @@ def check_native_report(db, names):
     required = {"table_name", "exported", "failed", "catalog_rows", "long_incomplete"}
     if not required <= fields:
         raise VerificationError("native decoder completeness report missing or unsupported")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='_forwarding_report' AND type='table'").fetchone():
+        metrics = dict(db.execute("SELECT metric,count FROM _forwarding_report"))
+        if metrics.get("unresolved", 0) or metrics.get("duplicate_roots", 0) or metrics.get("cycles", 0) or metrics.get("chunk_target_conflicts", 0):
+            raise VerificationError("native forwarding pointers unresolved")
     seen = set()
     unknown_catalog_counts = 0
     for name, count, failed, catalog, partial in db.execute(
