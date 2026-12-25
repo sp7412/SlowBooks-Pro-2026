@@ -23,6 +23,13 @@ class PreviewTests(unittest.TestCase):
             self.db.execute("UPDATE "+table+" SET count=1-count WHERE metric=?",(key,))
             with self.assertRaises(PreviewError):gate(self.db)
             self.db.execute("ROLLBACK TO t");self.db.execute("RELEASE t")
+    def test_explicit_synthetic_cannot_pass_native_preview(self):
+        self.db.execute("INSERT INTO _allocation_report VALUES ('synthetic_fixture',1),('native_candidate',0)")
+        with self.assertRaises(PreviewError):gate(self.db)
+        self.db.execute("UPDATE _allocation_report SET count=0 WHERE metric='synthetic_fixture'")
+        with self.assertRaises(PreviewError):gate(self.db)
+        self.db.execute("UPDATE _allocation_report SET count=1 WHERE metric='native_candidate'")
+        self.assertEqual(gate(self.db)["rows"],0)
     def test_detect_unreported_or_changed_rows(self):
         t=next(iter(REQUIRED))
         self.db.execute('INSERT INTO "'+t+'" VALUES (1)')
