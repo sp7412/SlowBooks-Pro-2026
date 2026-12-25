@@ -2,6 +2,12 @@
 
 This branch is a fork-only research draft. It does not enable native QBW reads or writes in SlowBooks, modify an existing QBW, circumvent passwords, or post to the company ledger. A successful reconstruction of a decoded projection is not proof of native completeness.
 
+## Revision 0.4 public synthetic lab
+
+The [SA17 fixture](SA17.md) matched all expected amounts and links under the 2xf reader. It was generated with the same project's separate Rust writer. OpenQBW saw the same page count but omitted 30 table names, including invoice tables. No full cross-reader agreement or native compatibility is claimed. [Two synthetic QBB variants](QBB_IMPORT.md) passed exact extraction, stage and discard. The disputed, damaged and non-company cases were refused. The original SA11 writer has not acquired native engine initialization through these changes.
+
+Local public subset results were 137 passing tests and a successful 20,000-transaction logical run. Bare-checkout discovery ran 225 cases with 197 passes, 16 errors and 12 skips due to absent external modules. The targeted SlowBooks suite passed 24 tests across SQLite, PostgreSQL and Chromium. SDK tests simulated the Request Processor. This round changed offline tools, tests, CI and documentation only.
+
 ## Current logical verification record (format revision 0.3)
 
 The branch advanced beyond the eight-catalog writer at `a9f33393`. The nine-catalog writer at `2bb1df1f` adds ISYSFKEY, file-only tree verification and a fresh rebuild. Historical figures for those generations below describe earlier environments. Neither physical benchmark, its SHA-256, nor the earlier 551-test result was reproduced here. The two expected large digests are separate checks in [research_lab.py](research_lab.py).

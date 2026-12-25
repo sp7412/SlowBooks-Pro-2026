@@ -2,6 +2,17 @@
 
 Tracks upstream #1778 (closed not planned). This isolated CLI is not a SlowBooks ledger importer or a genuine QuickBooks writer. No company data or full decoder/generator source archive is included; the generator and native-decoder patches below are reviewable separately. Run `python tools/qbw_research/qbw_research.py INPUT.qbw` for a bounded snapshot, SHA-256 and conservative header classification. A SQL Anywhere fingerprint is not proof of native compatibility.
 
+## Public fixture workflow
+
+Start with [SA17.md](SA17.md) for an independently generated synthetic company. No private SA11 packages are required for this path. The public generator and primary reader come from the same project. A separate OpenQBW comparison disagreed on the catalog. A successful projection covers only the tested accounting subset.
+
+1. [Read the synthetic SA17 file](SA17.md) and check account balances, postings and payment links. Refuse partial or disputed inputs.
+2. [Inspect or extract the QBB company stream](QBB_IMPORT.md) for the observed zlib profile. The offline lab compares compound streams with a second library.
+3. [Stage and review](MIGRATION_STAGE.md) a local projection, compare it against a disposable SlowBooks session and discard staged records. There is no apply operation.
+4. Separately, [test one manual journal through the SDK](SDK_EXPORT.md) on a licensed Windows machine. QuickBooks writes a disposable copy of an existing company. The stage cannot be supplied as journal input.
+
+The browser preview remains limited to its existing SA11 checks. Use the CLI for the new SA17 and QBB paths. The existing SA11 physical benchmarks still require the original packages.
+
 ## Current entry points
 
 - For this checkout alone run `python tools/qbw_research/stress_company.py --transactions 20000 --parties 2000`. This builds and checks a logical page plan in memory. The [public CI job](../../.github/workflows/qbw-research.yml) lists its explicit test subset. A passing job says nothing about missing private suites.

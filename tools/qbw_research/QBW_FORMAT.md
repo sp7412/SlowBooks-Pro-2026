@@ -1,6 +1,24 @@
-# QBW file format research and bidirectional export (revision 0.3)
+# QBW file format research and bidirectional export (revision 0.4)
 
 **Status: experimental, observed SQL Anywhere 11-era structures. Not a vendor specification.** This document describes the algorithms in the contributed research decoder and the qbsynth v1 writer. No private company file, records, credentials, or calibration material are included. Synthetic compatibility is not evidence of native QuickBooks Desktop compatibility. No production import or export should be enabled based solely on this document.
+
+## Revision 0.4 scope additions
+
+| Profile | Evidence | Limits |
+| --- | --- | --- |
+| SA17 format 3.201.12 | [Synthetic reproduction](SA17.md) on 79 pages using the 2xf public generator and reader. The independent ledger check matched 10 postings and two applications. | The second reader listed 71 of 101 table names and issued warnings. The observed format words alone cannot select an engine build. No engine or Desktop verification. |
+| QBB compound storage | [Vendor container specification and community wrapper observations](QBB_IMPORT.md). Synthetic v3 and v4 containers yielded the same 323,584 company bytes under two compound readers. | Auxiliary streams, wrapper version semantics, recovery and restoration remain outside the tested profile. |
+| Desktop SDK | [Documented qbXML and simulated request/response tests](SDK_EXPORT.md). | An application-controlled write into an existing disposable copy cannot validate source-free generation. |
+
+The page-count word at offset 0x1C in the generated SA11 profile is not a universal invariant. [OpenQBW section 3](https://github.com/Sigilweaver/OpenQBW/blob/main/SPECIFICATION.md) records a hint for its corpus. The SA17 adapter compares the reader's page geometry with the snapshot length and checks accounting evidence separately.
+
+```text
+QBB wrapper --> company stream --> private QBW snapshot
+                                             |
+                     SA17 reader + register and ledger checks
+                                             |
+                          private stage --> review --> discard
+```
 
 ## Revision 0.3 evidence map
 

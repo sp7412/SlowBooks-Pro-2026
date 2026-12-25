@@ -66,3 +66,7 @@ This limited profile omits names, descriptions, document details, applications,
 cash-basis books, subledgers and other company state. It cannot recreate a
 company or authorize a migration. The tests use the existing journal service
 to set up isolated examples. There is no new web route or transaction writer.
+
+## Other offline lab workflows
+
+The [SA17 fixture lab](../tools/qbw_research/SA17.md) and [QBB extractor](../tools/qbw_research/QBB_IMPORT.md) run separately from the browser. The [private staging adapter](../tools/qbw_research/MIGRATION_STAGE.md) records audit events, permits read-only destination comparison and can discard its own records. A [separate SDK experiment](../tools/qbw_research/SDK_EXPORT.md) transfers one authorized synthetic journal from a disposable SlowBooks company to a copy of an existing Desktop company. It has no HTTP route. Do not pass stage data or browser input to the SDK.
