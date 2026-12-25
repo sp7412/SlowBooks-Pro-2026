@@ -2,6 +2,12 @@
 
 This branch is a fork-only research draft. It does not enable native QBW reads or writes in SlowBooks, modify an existing QBW, circumvent passwords, or post to the company ledger. A successful reconstruction of a decoded projection is not proof of native completeness.
 
+## Revision 0.5 catalog and accounting checks
+
+[SA17 catalog verification](SA17_CATALOG.md) matched the public generator manifest. OpenQBW still misses 22 empty and eight populated tables on the test input. Stage creation now checks raw postings and reciprocal links before publication. [QBB](QBB_IMPORT.md) supports bounded streaming and private auxiliary retention. [SDK tests](SDK_EXPORT.md) cover batches of 1 to 25 eligible manual journals using simulated responses. No native engine acceptance was established.
+
+The public subset passed 155 tests plus the 20,000-transaction stress run. Bare discovery returned 215 passes, 16 missing-module errors and 12 skips out of 243. Targeted application regressions returned 28 passes and one warning across SQLite, PostgreSQL and Chromium. No production application endpoints changed.
+
 ## Revision 0.4 public synthetic lab
 
 The [SA17 fixture](SA17.md) matched all expected amounts and links under the 2xf reader. It was generated with the same project's separate Rust writer. OpenQBW saw the same page count but omitted 30 table names, including invoice tables. No full cross-reader agreement or native compatibility is claimed. [Two synthetic QBB variants](QBB_IMPORT.md) passed exact extraction, stage and discard. The disputed, damaged and non-company cases were refused. The original SA11 writer has not acquired native engine initialization through these changes.

@@ -1,6 +1,12 @@
-# QBW file format research and bidirectional export (revision 0.4)
+# QBW file format research and bidirectional export (revision 0.5)
 
 **Status: experimental, observed SQL Anywhere 11-era structures. Not a vendor specification.** This document describes the algorithms in the contributed research decoder and the qbsynth v1 writer. No private company file, records, credentials, or calibration material are included. Synthetic compatibility is not evidence of native QuickBooks Desktop compatibility. No production import or export should be enabled based solely on this document.
+
+## Revision 0.5 evidence
+
+- **Reproduced on generated SA17 input.** The [catalog walk](SA17_CATALOG.md) accounted for all 101 source table definitions, 1,852 columns and 3,233 rows. Of 30 tables omitted by OpenQBW, eight contained 44 rows. The two 2xf APIs share code. Their results cannot resolve every difference in the separate reader.
+- **Observed in this synthetic accounting profile.** [Staging](MIGRATION_STAGE.md) preserves the actual reciprocal source links separately from the normalized control lines. A source target may be a document detail posting. No rule for other engine builds is implied.
+- **Synthetic wrapper test.** [QBB bundles](QBB_IMPORT.md) preserve logical streams including nested and empty entries. No additional compression method, Desktop restore or engine write has been verified.
 
 ## Revision 0.4 scope additions
 

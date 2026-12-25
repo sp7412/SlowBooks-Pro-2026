@@ -28,7 +28,7 @@ jobs:
             test_native_catalog_probe test_native_bitmap test_native_import_preview \
             test_native_replay_snapshot test_decoded_archive_restore test_qbw_research \
             test_quickbooks_validation test_sqlanywhere_lab test_validate_sa11 \
-            test_qbb_import test_sa17_preview test_migration_stage test_sdk_export
+            test_qbb_import test_sa17_catalog test_sa17_preview test_migration_stage test_sdk_export
       - name: Check linked transactions across fiscal years
         working-directory: tools/qbw_research
         run: python stress_company.py --transactions 20000 --parties 2000 --chunk-size 2000 --free-pages 31
@@ -58,6 +58,7 @@ jobs:
         env:
           SLOWBOOKS_QBW_PREVIEW: '1'
         run: |
-          python -m pip install --only-binary=:all: qbw==202611.24.0 olefile==0.47 openqbw==0.2.0
+          python -m pip install --only-binary=:all: qbw==202611.24.0 sa17==202611.24.0 olefile==0.47 openqbw==0.2.0
           python sa17_lab.py "$RUNNER_TEMP/fixtures" --second-reader
+          python sa17_catalog.py "$RUNNER_TEMP/fixtures/one_currency.qbw"
           python qbb_lab.py "$RUNNER_TEMP/fixtures"

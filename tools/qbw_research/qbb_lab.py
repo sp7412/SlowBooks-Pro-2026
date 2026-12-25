@@ -77,6 +77,24 @@ def check_projection(path):
         == [(200, 300, 201, 302, 4500), (400, 500, 401, 502, 5000)]
     )
     check(
+        sorted(
+            (
+                e["transaction_id"],
+                e["target_1_id"],
+                e["transaction_2_id"],
+                e["target_2_id"],
+            )
+            for lnk in links
+            for e in lnk["source_edges"]
+        )
+        == [
+            (200, 201, 300, 302),
+            (300, 302, 200, 201),
+            (400, 402, 500, 502),
+            (500, 502, 400, 402),
+        ]
+    )
+    check(
         {
             j["source_transaction_id"]: j["open_cents"]
             for j in journals
@@ -96,11 +114,32 @@ def run(fixtures):
         root = Path(d)
         source = root / "test.qbb"
         for sector in (512, 4096):
-            source.write_bytes(wrap(data, sector=sector))
+            source.write_bytes(wrap(data, sector=sector, nested=data[:5000]))
+            bundle = root / f"{sector}.qbb.sqlite"
+            preserved = qbb_import.inspect(source, bundle=bundle)
+            check(preserved["auxiliary_streams_preserved"] == 2)
             contents = source.read_bytes()
             with olefile.OleFileIO(
                 io.BytesIO(contents), raise_defects=olefile.DEFECT_INCORRECT
             ) as other:
+                with closing(
+                    sqlite3.connect(bundle.as_uri() + "?mode=ro", uri=True)
+                ) as db:
+                    streams = other.listdir()
+                    check(
+                        len(streams)
+                        == db.execute(
+                            "SELECT count(*) FROM entries WHERE kind=2"
+                        ).fetchone()[0]
+                    )
+                    for components in streams:
+                        parent = 0
+                        for component in components:
+                            parent, payload = db.execute(
+                                "SELECT id,raw FROM entries WHERE name=? AND parent=?",
+                                (component, parent),
+                            ).fetchone()
+                        check(other.openstream(components).read() == payload)
                 check(
                     other.openstream("Compression_Header")
                     .read()
@@ -113,7 +152,7 @@ def run(fixtures):
             dest = root / f"{sector}.qbw"
             result = qbb_import.inspect(source, destination=dest)
             check(
-                dest.read_bytes() == data and result["auxiliary_streams_omitted"] == 1
+                dest.read_bytes() == data and result["auxiliary_streams_omitted"] == 2
             )
             report = qbb_import.inspect(source, sa17=True)
             check(report["reader"]["reconciled"] is True)
@@ -125,6 +164,21 @@ def run(fixtures):
                 and summary["journals_checked"] == 5
                 and summary["posting_lines"] == 10
                 and summary["postable"] is False
+            )
+            check(
+                summary["subledgers"]
+                == dict(
+                    customers=1,
+                    vendors=1,
+                    service_items=1,
+                    documents=4,
+                    document_lines=4,
+                    payments=2,
+                    open_invoices=1,
+                    open_bills=1,
+                    overdue_documents=2,
+                    aging_rows=2,
+                )
             )
             check_projection(stage)
             migration_stage.rollback(stage)
