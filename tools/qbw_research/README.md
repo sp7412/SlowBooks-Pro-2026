@@ -73,4 +73,31 @@ python -m unittest discover -s tests -v
 python tools/qbw_research/native_system_catalog.py FILL_DECODED_FILE C7_JSON
 ```
 
-Only aggregate structural results are returned; security catalog data is not exported. The genuine trial confirmed all 1,122 physical index roots and exact index map coverage, and decoded 175 table-map pairs with 170 exact header matches. A true dbspace free map and native page-0/catalog writer remain unimplemented. See [QBW_FORMAT.md](QBW_FORMAT.md) and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for the evidence, limits and validation gates.
+Only aggregate structural results are returned; security catalog data is not exported. The genuine trial confirmed all 1,122 physical index roots and exact index map coverage, and decoded 175 table-map pairs with 170 exact header matches. The later patch below resolves the observed dbspace free map; independent page-0/catalog construction remains unimplemented. See [QBW_FORMAT.md](QBW_FORMAT.md) and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for the evidence, limits and validation gates.
+
+## Current native SA11 research workflow (supersedes earlier incomplete-map status)
+
+After the four earlier native decoder patches, apply:
+```sh
+git apply --check /path/to/qbw-native-decoder-bootstrap-allocation.patch
+git apply /path/to/qbw-native-decoder-bootstrap-allocation.patch
+python -m unittest discover -s tests -v
+```
+
+The patch includes type-1 bootstrap row recognition, domain-31 bitmap fields, validated forwarding, short binary long descriptors and strict regional free-page map decoding. Use the supplied decoder on a **legitimate private copy**, with matching local sector-seven calibration. `native_system_catalog.py` now reports exact table/index ownership and all regional map plane memberships, with the eighth-plane result explicitly heuristic.
+
+For a fully reconciled local native decoder SQLite snapshot, run the read-only accounting preflight:
+```sh
+PYTHONPATH=/path/to/patched/qbw_tools/decoder python tools/qbw_research/native_import_preview.py PRIVATE_DECODED.sqlite
+```
+
+It performs integrity, row-count, allocation, forwarding and accounting balance checks, and returns only aggregate counts. It does not import or post into SlowBooks. Do not call this local research tool directly on arbitrary uploaded SQLite files.
+
+For a **new local research copy only**, reconstruct the unchanged genuine source layout:
+```sh
+PYTHONPATH=/path/to/patched/qbw_tools/decoder python tools/qbw_research/native_replay.py PRIVATE_ORIGINAL.qbw PRIVATE_DECODED.sqlite PRIVATE_MATCHING_C7.json NEW_RESEARCH_COPY.qbw --ack-source-template
+```
+
+The source and destination must be separate; the destination must not exist. The writer checks all supported SQL values and long payloads and publishes only a byte-identical reconstruction, using the original native layout, catalogs, index bytes, unknown metadata and compressed representations. It will not generate a standalone new QBW or attempt changed record/index updates. Use the separately labeled `decoded_archive.py` for lossless qbsynth synthetic-envelope round trips. Neither is a verified QuickBooks Desktop export.
+
+See [QBW_FORMAT.md](QBW_FORMAT.md) for detailed binary format and [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for verified aggregate results and remaining interoperability/UI gates.
