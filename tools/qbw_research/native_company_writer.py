@@ -20,8 +20,8 @@ import re
 import sqlite3
 import tempfile
 
-from qbsynth.fileio import check_qbw_path, open_sqlite_readonly
-from qbsynth.qbw import container, schema
+from time import perf_counter
+import logical_verify
 import native_company_catalog as catalog
 import native_company_pages as physical
 import native_engine_metadata as metadata
@@ -30,7 +30,7 @@ import native_row_writer as rw
 from native_dataset import resolve_dataset
 from native_system_catalog import run_audit
 from verify_company_indexes import parse_collations, _unique_object
-from verified_export import tables, quote, check_native_report, REPORT
+from snapshot_checks import tables, quote, check_native_report, REPORT
 
 STRIDE = 4064
 PAGE = 4096
@@ -175,6 +175,7 @@ def _definitions(db, custom, indexes, id_indexes, collations=None):
         require(len(info) == len(cols) and not any(r[6] for r in info),
                 "hidden or generated columns require an explicit materialized snapshot")
         if custom is None:
+            from qbsynth.qbw import schema
             fields = [asdict(schema.classify(n)) for n in cols]
         else:
             fields = [dict(c) for c in custom[table]]
@@ -262,7 +263,9 @@ def _rows(db, table, cols):
 
 
 class _Allocator:
-    def __init__(self, start=1):
+    def __init__(self, start=1, *, chunk_size=380):
+        self.chunk_size = chunk_size
+        self.index_seconds = 0.0
         self.next = start
 
     def take(self, count):
@@ -282,7 +285,7 @@ class _Long:
         # Keep opaque chunk bodies away from the sparse correction bytes.
         # The last sector then retains independent evidence even if the
         # entire value is high-bit text or binary.
-        chunk = 380
+        chunk = self.alloc.chunk_size
         count = (len(payload) + chunk - 1) // chunk
         require(count <= 10000, "long chain exceeds reader traversal bound")
         pool = rw.LongPagePool(self.owner, self.alloc.take(count), chunk_payload=chunk)
@@ -304,6 +307,23 @@ def _keys(fields, spec, locations):
             ((pn, slot, tuple(row[n] for n in spec.columns)) for pn,slot,row in locations))
 
 
+def _groups(rows):
+    """Stream rows into the available logical extent, including slot overhead."""
+    group = []
+    available = rw.ROW_END - rw.HEAD
+    for row in rows:
+        needed = len(row) + 2
+        require(needed <= rw.ROW_END - rw.HEAD, "row exceeds page extent")
+        if needed > available:
+            yield group
+            group = []
+            available = rw.ROW_END - rw.HEAD
+        group.append(row)
+        available -= needed
+    if group:
+        yield group
+
+
 def _table(tid, fields, records, specs, alloc, pages, trees, ordinary, extension,
            *, system=False):
     pool = _Long(tid, alloc)
@@ -318,7 +338,7 @@ def _table(tid, fields, records, specs, alloc, pages, trees, ordinary, extension
             pending.append(record)
             yield raw
 
-    for group in container.iter_row_pages(encoded()):
+    for group in _groups(encoded()):
         pn, = alloc.take(1)
         pages[pn] = rw.encode_row_page(pn, tid, group, physical_type=1 if system else 5)
         ordinary.add(pn)
@@ -331,19 +351,25 @@ def _table(tid, fields, records, specs, alloc, pages, trees, ordinary, extension
     pages.update(pool.pages)
     for spec in specs:
         domains, entries = _keys(fields, spec, positions)
+        started = perf_counter()
         tree = ix.build_index(tid, spec.index, domains, entries, alloc.take,
                               unique=spec.unique, collations=spec.collations, descending=spec.descending)
+        alloc.index_seconds += perf_counter() - started
         trees[tid,spec.index] = tree
         pages.update(tree.pages)
     return total
 
 
-def _plan(db, schemas, specs, created_at):
+def _plan(db, schemas, specs, created_at, *, free_pages=12, chunk_size=380, timings=None):
+    require(type(free_pages) is int and 12 <= free_pages <= 65536,
+            "free page reserve outside supported observation range")
+    require(type(chunk_size) is int and 1 <= chunk_size <= rw.ROW_END - rw.HEAD - 9,
+            "invalid chunk capacity")
     ids = {name: i for i,name in enumerate(schemas, 1)}
     keys = defaultdict(list)
     for spec in specs:
         keys[spec.table].append(spec)
-    alloc = _Allocator()
+    alloc = _Allocator(chunk_size=chunk_size)
     bootstrap, reference = alloc.take(2)
     pages, trees, counts = {}, {}, {}
     ordinary, extension = {}, {}
@@ -356,19 +382,21 @@ def _plan(db, schemas, specs, created_at):
         counts[name] = _table(ids[name], cols, records, keys[name], alloc, pages,
                               trees, ordinary[name], extension[name])
 
+    index_seconds = alloc.index_seconds
     start = alloc.next
     # The catalog describes itself, including its own trees. Rebuild just
     # this suffix until re-deriving every catalog record yields identical
     # values from the actual page sets, root addresses and counters.
     rows = catalog.records(schemas, specs, counts, ordinary, extension, trees, start, created_at)
     for iteration in range(1, 17):
-        alloc = _Allocator(start)
+        alloc = _Allocator(start, chunk_size=chunk_size)
         suffix = {}
         for name, cols in catalog.SYSTEM.items():
             ordinary[name], extension[name] = set(), set()
             _table(ids[name], cols, rows[name], keys[name], alloc, suffix, trees,
                    ordinary[name], extension[name], system=True)
-        free = set(alloc.take(12))
+        index_seconds += alloc.index_seconds
+        free = set(alloc.take(free_pages))
         n = alloc.next
         fresh = catalog.records(schemas, specs, counts, ordinary, extension, trees, n, created_at)
         if rows == fresh:
@@ -394,6 +422,8 @@ def _plan(db, schemas, specs, created_at):
               free, maps, regional]
     require(sum(map(len, claims)) == n-1 and set(pages) == set(range(1,n)),
             "overlapping or missing physical pages")
+    if timings is not None:
+        timings["index_seconds"] = index_seconds
     return header, pages, trees, ordinary, extension, counts, free, iteration
 
 
@@ -478,6 +508,7 @@ def _audit(data, c7, decoded, schemas, specs, trees, ordinary, extension, free,
 
 def _compare(db, path, data, c7, schemas, counts):
     import export11
+    from qbsynth.fileio import open_sqlite_readonly
     with redirect_stdout(io.StringIO()):
         export11.export(data,c7,str(path),fixture=True)
     with closing(open_sqlite_readonly(path)) as out:
@@ -492,8 +523,9 @@ def _compare(db, path, data, c7, schemas, counts):
 
 
 def write_company(source, destination, *, seed=1, schemas=None, indexes=(),
-                  id_indexes=False, created_at=None, collations=None):
+                  id_indexes=False, created_at=None, collations=None, free_pages=12, chunk_size=380):
     """Publish only after independent decoding, allocation and value checks."""
+    from qbsynth.fileio import check_qbw_path, open_sqlite_readonly
     dest = Path(destination)
     check_qbw_path(str(dest), False, inputs=(str(source),))
     created_at = created_at or datetime.now().replace(second=0,microsecond=0)
@@ -502,15 +534,22 @@ def write_company(source, destination, *, seed=1, schemas=None, indexes=(),
         db.execute("BEGIN")
         require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "source integrity failed")
         schemas, specs = _definitions(db,schemas,indexes,id_indexes,collations)
-        staged, summary = stage_company(db, directory, schemas, specs, seed, created_at)
+        staged, summary = stage_company(db, directory, schemas, specs, seed, created_at, free_pages=free_pages, chunk_size=chunk_size)
         os.link(staged,dest)
         return summary
 
 
-def stage_company(db, directory, schemas, specs, seed, created_at):
+def stage_company(db, directory, schemas, specs, seed, created_at, *, free_pages=12, chunk_size=380):
     """Assemble and verify inside a private directory. The caller publishes."""
-    header, pages, trees, ordinary, extension, counts, free, passes = _plan(
-        db,schemas,specs,created_at)
+    timings = {}
+    started = perf_counter()
+    plan = _plan(db,schemas,specs,created_at,free_pages=free_pages,chunk_size=chunk_size,timings=timings)
+    timings["plan_seconds"] = perf_counter() - started
+    header, pages, trees, ordinary, extension, counts, free, passes = plan
+    checked = perf_counter()
+    logical = logical_verify.verify(db,schemas,specs,created_at,plan)
+    timings["logical_seconds"] = perf_counter() - checked
+    encoded = perf_counter()
     staged = Path(directory)/"candidate.qbw"
     with staged.open("xb") as f:
         os.chmod(staged,0o600)
@@ -519,10 +558,15 @@ def stage_company(db, directory, schemas, specs, seed, created_at):
         os.fsync(f.fileno())
     raw = staged.read_bytes()
     require(raw[:PAGE] == header and len(raw) == (1+len(pages))*PAGE, "header or length changed")
+    timings["encoding_seconds"] = perf_counter() - encoded
+    discovered = perf_counter()
     data,c7,decoded = physical.decode(raw)
+    timings["discovery_seconds"] = perf_counter() - discovered
+    verified = perf_counter()
     report = _audit(data,c7,decoded,schemas,specs,trees,ordinary,extension,free,
                     pages,counts,created_at)
     _compare(db,Path(directory)/"reopened.sqlite",data,c7,schemas,counts)
+    timings["verification_seconds"] = perf_counter() - verified
     summary = dict(sha256=hashlib.sha256(raw).hexdigest(), pages=len(raw)//PAGE,
                    generated=True, engine_verified=False, catalog_passes=passes,
                    tables=len(counts), rows=sum(counts.values()),
@@ -536,7 +580,7 @@ def stage_company(db, directory, schemas, specs, seed, created_at):
                    max_depth=max(t.depth for t in trees.values()),
                    long_pages=sum(map(len,extension.values())), free_pages=len(free),
                    regional_maps=report["allocation"]["regional_maps"],
-                   record_multiset_match=True)
+                   record_multiset_match=True, **logical, **timings)
     return staged, summary
 
 
@@ -549,12 +593,14 @@ def main():
     cli.add_argument("--id-indexes", action="store_true",
                      help="add a nonunique first *_id key to otherwise unindexed data tables")
     cli.add_argument("--definitions",type=Path,help="JSON object with optional schemas, indexes and collations")
+    cli.add_argument("--free-pages", type=int, default=12)
+    cli.add_argument("--chunk-size", type=int, default=380)
     args = cli.parse_args()
     config = (json.loads(args.definitions.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
               if args.definitions else {})
     require(isinstance(config,dict) and set(config) <= {"schemas","indexes","collations"}, "unknown definition")
     result = write_company(args.source,args.destination,seed=args.seed,created_at=args.created_at,
-                           id_indexes=args.id_indexes,**config)
+                           id_indexes=args.id_indexes,free_pages=args.free_pages,chunk_size=args.chunk_size,**config)
     print(json.dumps(result,sort_keys=True))
 
 
