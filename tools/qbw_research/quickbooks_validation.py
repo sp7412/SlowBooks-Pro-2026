@@ -1,7 +1,7 @@
 """Local QuickBooks Desktop report comparison for isolated QBW test copies.
 
 The live path requires Windows, pywin32, the registered Intuit SDK and a
-licensed QuickBooks Desktop. Only HostQuery and three fixed report queries
+licensed QuickBooks Desktop. Only HostQuery and fixed report queries
 are sent. Verify Data and closing/reopening are separate operator observations.
 No live ledger updates or automated repairs. See QUICKBOOKS_VALIDATION.md.
 """
@@ -18,6 +18,8 @@ from xml.etree import ElementTree as ET
 
 
 REPORTS = ("TrialBalance", "BalanceSheetStandard", "ProfitAndLossStandard")
+SUPPLEMENTAL = ("CustomerBalanceSummary", "VendorBalanceSummary", "InventoryValuationSummary")
+ACCEPTANCE_FORMAT = "qbw-desktop-edit-evidence-v1"
 HOST_FIELDS = ("ProductName", "MajorVersion", "MinorVersion", "Country")
 FORMAT = "qbw-desktop-report-evidence-v1"
 MAX_XML = 32 * 1024 * 1024
@@ -49,17 +51,23 @@ def _scope(start, end, basis):
     return {"start": start, "end": end, "basis": basis}
 
 
+def _names(scope):
+    return REPORTS + SUPPLEMENTAL if scope.get("acceptance") else REPORTS
+
+
 def _request(scope):
     root = ET.Element("QBXML")
     msgs = ET.SubElement(root, "QBXMLMsgsRq", onError="stopOnError")
     ET.SubElement(msgs, "HostQueryRq", requestID="1")
-    for i, name in enumerate(REPORTS, 2):
+    for i, name in enumerate(_names(scope), 2):
         query = ET.SubElement(msgs, "GeneralSummaryReportQueryRq", requestID=str(i))
         ET.SubElement(query, "GeneralSummaryReportType").text = name
         period = ET.SubElement(query, "ReportPeriod")
         ET.SubElement(period, "FromReportDate").text = scope["start"]
         ET.SubElement(period, "ToReportDate").text = scope["end"]
-        ET.SubElement(query, "ReportBasis").text = scope["basis"]
+        # SDK Programmer's Guide table 9-18 forbids a basis on the other three.
+        if name in REPORTS:
+            ET.SubElement(query, "ReportBasis").text = scope["basis"]
     return '<?xml version="1.0"?><?qbxml version="6.0"?>' + ET.tostring(root, encoding="unicode")
 
 
@@ -81,7 +89,7 @@ def _positive(value):
     return int(value)
 
 
-def _report(report, basis):
+def _report(report, basis, name, acceptance):
     """Validate the qbXML structure and compare every reported cell exactly.
 
     QuickBooks may omit empty cells. Column numbers name the populated cells.
@@ -101,7 +109,8 @@ def _report(report, basis):
         types[col] = desc.get("dataType")
     rows = _one(report, "ReportData")
     require(len(rows) == row_count, "report row count differs")
-    cells = amounts = 0
+    cells = amounts = quantities = 0
+    amounts_digest = hashlib.sha256()
     seen_rows = set()
     for row in rows:
         require(row.tag in {"TextRow", "DataRow", "SubtotalRow", "TotalRow"},
@@ -115,13 +124,21 @@ def _report(report, basis):
             require(col in types and col not in seen_cols and "value" in cell.attrib,
                     "duplicate or invalid cell")
             seen_cols.add(col)
-            if cell.get("dataType", types[col]) == "AMTTYPE" and cell.get("value"):
+            kind = cell.get("dataType", types[col])
+            if kind == "QUANTYPE" and cell.get("value"):
+                require(re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", cell.get("value")),
+                        "invalid quantity")
+                quantities += 1
+            if kind == "AMTTYPE" and cell.get("value"):
                 # No rounding, binary floating point or silent format conversion.
                 require(re.fullmatch(r"-?[0-9]+(?:\.[0-9]{1,2})?", cell.get("value")),
                         "unsupported monetary precision")
+                amounts_digest.update(cell.get('value').encode('ascii') + b'\0')
                 amounts += 1
             cells += 1
     require(amounts, "report contains no monetary values")
+    if name == "InventoryValuationSummary":
+        require(quantities, "inventory report contains no quantities")
     # Ignore only indentation between elements. Preserve meaningful whitespace,
     # column descriptors, account hierarchy, dates, totals and row order.
     for child in report.iter():
@@ -130,7 +147,9 @@ def _report(report, basis):
         if child.tail and not child.tail.strip():
             child.tail = None
     normal = ET.canonicalize(ET.tostring(report, encoding="unicode"))
-    return {"rows": row_count, "columns": col_count, "cells": cells, "amounts": amounts,
+    extra = ({"monetary_sha256": amounts_digest.hexdigest()}
+             if acceptance and name == "TrialBalance" else {})
+    return {**extra, "rows": row_count, "columns": col_count, "cells": cells, "amounts": amounts,
             "sha256": hashlib.sha256(normal.encode("utf-8")).hexdigest()}
 
 
@@ -143,11 +162,11 @@ def _parse(xml, scope):
         raise ValidationError("unreadable qbXML") from None
     require(root.tag == "QBXML" and len(root) == 1, "bad qbXML envelope")
     messages = _one(root, "QBXMLMsgsRs")
-    require(len(messages) == len(REPORTS) + 1, "partial response")
+    require(len(messages) == len(_names(scope)) + 1, "partial response")
     items = {}
     for msg in messages:
         ident = _positive(msg.get("requestID"))
-        require(ident not in items and ident <= len(REPORTS) + 1, "wrong request ID")
+        require(ident not in items and ident <= len(_names(scope)) + 1, "wrong request ID")
         expected = "HostQueryRs" if ident == 1 else "GeneralSummaryReportQueryRs"
         require(msg.tag == expected and msg.get("statusCode") == "0" and
                 msg.get("statusSeverity") == "Info", "SDK response failed or has warnings")
@@ -156,8 +175,10 @@ def _parse(xml, scope):
     require(_text(host, "IsAutomaticLogin").lower() in ("false", "0"),
             "interactive Desktop session required")
     details = {name: _text(host, name) for name in HOST_FIELDS}
-    reports = {name: _report(_one(items[i], "ReportRet"), scope["basis"])
-               for i, name in enumerate(REPORTS, 2)}
+    reports = {name: _report(_one(items[i], "ReportRet"),
+                             scope["basis"] if name in REPORTS else "None", name,
+                             scope.get("acceptance", False))
+               for i, name in enumerate(_names(scope), 2)}
     return {"host": details, "reports": reports}
 
 
@@ -194,7 +215,7 @@ def _source(path):
     return path
 
 
-def capture(source, role, start, end, basis, *, confirm=input):
+def capture(source, role, start, end, basis, *, confirm=input, acceptance=False):
     """Capture before/after reports on a disposable copy only.
 
     The original remains closed and is checked before and after. Opening a
@@ -203,13 +224,15 @@ def capture(source, role, start, end, basis, *, confirm=input):
     source = _source(source)
     require(role in ("reference", "candidate"), "unsupported evidence role")
     scope = _scope(start, end, basis)
+    if acceptance:
+        scope["acceptance"] = True
     original = _digest(source)
     with tempfile.TemporaryDirectory(prefix="qbw-validation-") as temp:
         work = Path(temp) / "Validation.qbw"
         shutil.copyfile(source, work)
         require(_digest(work) == original and not work.samefile(source), "copy verification failed")
         identity = work.stat()
-        first = None
+        first = after_edit = None
         for phase in ("open", "reopen"):
             instruction = ("Open" if phase == "open" else "Close the company and reopen")
             require(confirm(f"{instruction} this disposable copy in QuickBooks Desktop: {work}\n"
@@ -221,33 +244,80 @@ def capture(source, role, start, end, basis, *, confirm=input):
             result = _query(work, scope)
             if first is None:
                 first = result
+                if acceptance:
+                    require(confirm("On this disposable copy only, enter the authorized "
+                                    "in-period test transaction, save and check its details. "
+                                    "Enter SAVED: ") == "SAVED", "edit was not confirmed")
+                    require(not work.is_symlink() and os.path.samestat(identity, work.stat()),
+                            "staged company was replaced")
+                    after_edit = _query(work, scope)
+                    require(first["host"] == after_edit["host"], "host changed during edit")
+                    require(first["reports"]["TrialBalance"]["monetary_sha256"] !=
+                            after_edit["reports"]["TrialBalance"]["monetary_sha256"],
+                            "expected a trial balance change")
             else:
-                require(first == result, "host or report changed after reopen")
+                require((after_edit or first) == result, "host or report changed after reopen")
+                if acceptance:
+                    require(confirm("Check the saved transaction details and links against "
+                                    "the test plan. Enter PERSISTED: ") == "PERSISTED",
+                            "transaction persistence was not confirmed")
         require(confirm("Close the disposable company in QuickBooks. Enter CLOSED: ") == "CLOSED",
                 "closing the disposable company was not confirmed")
+        if acceptance:
+            require(not work.is_symlink() and os.path.samestat(identity, work.stat()),
+                    "staged company was replaced")
+            saved = _digest(work)
+            require(saved != original, "unchanged candidate after transaction")
+            require(confirm(f"Independently re-read this closed test file: {work}\n"
+                            "Check the edited records and reconcile all linked balances. "
+                            "Only on exact agreement enter RECONCILED: ") == "RECONCILED",
+                    "native readback not confirmed")
+            require(_digest(work) == saved, "closed copy changed during native readback")
     require(_digest(source) == original, "source changed during capture")
-    return {"format": FORMAT, "role": role, "source_sha256": original, "scope": scope,
+    extra = ({"after_edit_reports": after_edit["reports"],
+              "saved_transaction_operator_confirmed": True,
+              "native_reconciliation_operator_confirmed": True} if acceptance else {})
+    return {"format": ACCEPTANCE_FORMAT if acceptance else FORMAT, **extra,
+            "role": role, "source_sha256": original, "scope": scope,
             "verify_data_operator_confirmed_twice": True, "reopen_operator_confirmed": True,
             "reports_match_after_reopen": True, **first}
 
 
 def _validate_evidence(item, source, role):
-    require(isinstance(item, dict) and item.get("format") == FORMAT and item.get("role") == role,
+    require(isinstance(item, dict) and item.get("format") in (FORMAT, ACCEPTANCE_FORMAT) and item.get("role") == role,
             "unrecognized evidence")
     require(item.get("source_sha256") == _digest(_source(source)), "QBW digest differs")
     for field in ("verify_data_operator_confirmed_twice", "reopen_operator_confirmed",
                   "reports_match_after_reopen"):
         require(item.get(field) is True, "missing Verify Data or reopen evidence")
     scope = item.get("scope")
-    require(isinstance(scope, dict) and set(scope) == {"start", "end", "basis"},
-            "invalid evidence scope")
-    _scope(**scope)
+    acceptance = item["format"] == ACCEPTANCE_FORMAT
+    expected_keys = {"start", "end", "basis"} | ({"acceptance"} if acceptance else set())
+    require(isinstance(scope, dict) and set(scope) == expected_keys and
+            scope.get("acceptance", False) is acceptance, "invalid evidence scope")
+    _scope(scope["start"], scope["end"], scope["basis"])
     host = item.get("host")
     require(isinstance(host, dict) and set(host) == set(HOST_FIELDS)
             and all(isinstance(v, str) and v.strip() for v in host.values()),
             "incomplete QuickBooks version evidence")
-    reports = item.get("reports")
-    require(isinstance(reports, dict) and set(reports) == set(REPORTS), "missing reports")
+    _validate_reports(item.get("reports"), scope)
+    if acceptance:
+        require(item.get("saved_transaction_operator_confirmed") is True and
+                item.get("native_reconciliation_operator_confirmed") is True,
+                "missing edit or reconciliation confirmation")
+        _validate_reports(item.get("after_edit_reports"), scope)
+        for field in ("sha256", "monetary_sha256"):
+            require(item["reports"]["TrialBalance"][field] !=
+                    item["after_edit_reports"]["TrialBalance"][field], "unchanged trial balance")
+
+
+def _validate_reports(reports, scope):
+    require(isinstance(reports, dict) and set(reports) == set(_names(scope)), "missing reports")
+    if scope.get("acceptance"):
+        trial = reports["TrialBalance"]
+        require(isinstance(trial, dict) and isinstance(trial.get("monetary_sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", trial["monetary_sha256"]),
+                "missing monetary digest")
     for report in reports.values():
         require(isinstance(report, dict) and isinstance(report.get("sha256"), str) and
                 re.fullmatch(r"[0-9a-f]{64}", report["sha256"]), "invalid report digest")
@@ -265,10 +335,16 @@ def compare(reference, candidate, reference_evidence, candidate_evidence):
             "reference and candidate have identical bytes")
     for key in ("scope", "host", "reports"):
         require(reference_evidence[key] == candidate_evidence[key], key + " differ")
-    return {"matching_reports": len(REPORTS),
+    edited = candidate_evidence["format"] == ACCEPTANCE_FORMAT
+    if edited:
+        require(reference_evidence["after_edit_reports"] == candidate_evidence["after_edit_reports"],
+                "reports differ after edit")
+    return {"matching_reports": len(candidate_evidence["reports"]),
             "matching_cells": sum(v["cells"] for v in candidate_evidence["reports"].values()),
             "verify_data": "operator-confirmed", "reopen": "operator-confirmed",
-            "evidence_origin_authenticated": False, "edit_save_tested": False,
+            "evidence_origin_authenticated": False, "edit_save_tested": edited,
+            "matching_reports_after_edit": len(candidate_evidence["reports"]) if edited else 0,
+            "native_reconciliation": "operator-confirmed" if edited else "untested",
             "production_compatibility_certified": False, "postable": False}
 
 
@@ -293,6 +369,8 @@ def main(argv=None):
     live.add_argument("--start", required=True)
     live.add_argument("--end", required=True)
     live.add_argument("--basis", choices=("Accrual", "Cash"), required=True)
+    live.add_argument("--acceptance", action="store_true",
+                      help="require subledgers, an operator edit and native reconciliation")
     offline = commands.add_parser("compare")
     for name in ("reference", "candidate", "reference_evidence", "candidate_evidence"):
         offline.add_argument(name)
@@ -303,10 +381,11 @@ def main(argv=None):
             dest = Path(args.evidence)
             require(dest.suffix.lower() == ".json" and not os.path.lexists(dest),
                     "expected a new JSON evidence file")
-            data = capture(args.source, args.role, args.start, args.end, args.basis)
+            data = capture(args.source, args.role, args.start, args.end, args.basis,
+                           acceptance=args.acceptance)
             with dest.open("x", encoding="utf-8") as f:
                 json.dump(data, f, sort_keys=True)
-            print("Recorded local evidence from two query sessions.")
+            print("Recorded local evidence from interactive query sessions.")
         else:
             result = compare(args.reference, args.candidate,
                              _read(args.reference_evidence), _read(args.candidate_evidence))

@@ -213,5 +213,76 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("confidential", output.getvalue())
 
 
+    def detailed_response(self):
+        tree = ET.fromstring(response())
+        for index, name in enumerate(q.SUPPLEMENTAL, 5):
+            item = ET.fromstring(ET.tostring(tree[0][1]))
+            item.set("requestID", str(index))
+            report = item.find("ReportRet")
+            report.find("ReportBasis").text = "None"
+            report.find("ReportTitle").text = name
+            if name == "InventoryValuationSummary":
+                report.find("ColDesc").set("dataType", "QUANTYPE")
+                report.find(".//ColData").set("value", "21.112")
+            tree[0].append(item)
+        return ET.tostring(tree, encoding="unicode")
+
+    def detailed_capture(self, source, role, *, saved=True, replies=None, reconciled=True):
+        fake = FakeProcessor(None)
+        initial = self.detailed_response()
+        edited = initial.replace("531.62", "123.45", 1)
+        fake.replies = replies or [initial, edited, edited]
+
+        def confirm(text):
+            if "copy in QuickBooks Desktop: " in text:
+                fake.path = Path(text.split("Desktop: ")[1].splitlines()[0])
+            if "SAVED" in text and saved:
+                fake.path.write_bytes(b"test operator edit")
+            if "RECONCILED" in text and not reconciled:
+                return "STOP"
+            return text.split()[-1].strip(":")
+
+        with patch.object(q, "_processor", return_value=(fake, 43, 97)):
+            return q.capture(source, role, **self.scope, confirm=confirm, acceptance=True)
+
+    def test_supplemental_report_basis_and_quantities(self):
+        scope = dict(self.scope, acceptance=True)
+        queries = ET.fromstring(q._request(scope))[0]
+        self.assertEqual(len(queries), 7)
+        for name, request in zip(q.SUPPLEMENTAL, queries[4:]):
+            self.assertEqual(request.findtext("GeneralSummaryReportType"), name)
+            self.assertIsNone(request.find("ReportBasis"))
+        data = self.detailed_response()
+        for bad in (response(), data.replace(">None<", ">Cash<"),
+                    data.replace("21.112", "NaN"), data.replace("QUANTYPE", "STRTYPE")):
+            with self.assertRaises(q.ValidationError):
+                q._parse(bad, scope)
+
+    def test_controlled_edit_reconciliation(self):
+        ref = self.detailed_capture(self.a, "reference")
+        candidate = self.detailed_capture(self.b, "candidate")
+        result = q.compare(self.a, self.b, ref, candidate)
+        self.assertEqual(result["matching_reports_after_edit"], 6)
+        self.assertEqual(result["native_reconciliation"], "operator-confirmed")
+        self.assertTrue(result["edit_save_tested"])
+        self.assertFalse(result["postable"])
+        self.assertNotIn("123.45", json.dumps(candidate))
+        self.assertEqual(self.b.read_bytes(), b"candidate case")
+        with self.assertRaises(q.ValidationError):
+            q.compare(self.a, self.b, ref, dict(candidate, saved_transaction_operator_confirmed=1))
+        candidate["after_edit_reports"]["VendorBalanceSummary"]["sha256"] = "a" * 64
+        with self.assertRaises(q.ValidationError):
+            q.compare(self.a, self.b, ref, candidate)
+
+    def test_failed_persistence_or_readback(self):
+        data = self.detailed_response()
+        label_only = data.replace("TrialBalance", "changed label")
+        for opts in (dict(replies=[data, data]), dict(saved=False), dict(reconciled=False),
+                     dict(replies=[data, label_only, label_only]),
+                     dict(replies=[data, data.replace("531.62", "9.99"), data])):
+            with self.assertRaises(q.ValidationError):
+                self.detailed_capture(self.b, "candidate", **opts)
+
+
 if __name__ == "__main__":
     unittest.main()
