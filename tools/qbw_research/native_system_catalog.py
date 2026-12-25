@@ -3,10 +3,10 @@
 Uses schemas from the matching file's documented SYS* views (not hardcoded
 company values); does not export catalog contents or credentials. The
 observed bootstrap owner IDs and field layouts must be corroborated against
-metadata/headers. This is not a decoder of the dbspace-wide free-page map.
+metadata/headers. The independently decoded dbspace-wide free-page map excludes stale headers.
 """
 from collections import Counter, defaultdict
-from native_bitmap import decode_bitmap, BitmapError
+from native_bitmap import decode_bitmap, decode_bitmap_prefix, BitmapError
 
 # Observed bootstrap IDs, corroborated by matching system-view schemas and
 # (for core index/object catalogs) independent link/bitmap evidence.
@@ -47,7 +47,14 @@ def discover_schemas(names,schemas):
     are derived and excluded from the underlying table.
     """
     found={}
+    # Type-1 bootstrap row pages provide the actual names and schemas.
+    # Prefer exact catalog column definitions, including domain 31 maps.
+    for owner, name in names.items():
+        cols = schemas.get(owner)
+        if name.startswith("ISYS") and cols and [c.get("column_id") for c in cols] == list(range(1, len(cols)+1)):
+            found[owner] = (name, cols, "native catalog column definitions")
     for owner,view in VIEWS.items():
+        if owner in found:continue
         source=source_columns(names,schemas,view)
         if not source:continue
         if owner in CORE:
@@ -153,6 +160,17 @@ def audit_maps(records,pages,expected, *, index=False):
 
 def run_audit(data,pages,names,schemas):
     import schema11 as s
+    from forward11 import forwarding, live_rows
+    from dbspace11 import free_map, MapError, head_sectors
+    try:
+        allocation=free_map(data)
+    except MapError:
+        allocation=None
+    stale_rows=0
+    if allocation:
+        stale_rows=len(set(pages)&allocation.free_pages)
+        pages={pn:p for pn,p in pages.items() if pn not in allocation.free_pages}
+    targets,stubs,forward_counts=forwarding(pages)
     derived=discover_schemas(names,schemas)
     owner_pages=defaultdict(list)
     for p in pages.values():owner_pages[p.owner].append(p)
@@ -163,12 +181,9 @@ def run_audit(data,pages,names,schemas):
         # System catalogs can contain long chunks; first obtain descriptors
         # against full typed schemas, then exclude referenced chunk slots.
         for p in owner_pages.get(owner,[]):
-            if p.kind>=17:continue
-            for slot,row,trusted in p.rows():
+            for slot,row,trusted in live_rows(p,targets,stubs):
                 if not trusted:
                     counts["untrusted"]+=1;continue
-                if len(row)==9 and row[2]&4:
-                    counts["forwarding"]+=1;continue
                 rec=exact_walk(row,cols)
                 if rec is None:
                     counts["unclassified"]+=1;continue
@@ -182,6 +197,10 @@ def run_audit(data,pages,names,schemas):
         if owner in CORE or owner in (6,70):decoded[owner]=rows
         catalog_counts[view]={"owner":owner,"evidence":evidence,**dict(counts)}
     headers=native_index_headers(data)
+    stale_indexes=0
+    if allocation:
+        stale_indexes=len(set(headers)&allocation.free_pages)
+        headers={pn:pair for pn,pair in headers.items() if pn not in allocation.free_pages}
     expected=defaultdict(set)
     for pn,pair in headers.items():expected[pair].add(pn)
     idx_rows=decoded.get(4,[])
@@ -200,28 +219,101 @@ def run_audit(data,pages,names,schemas):
        "column_object_ids":len(column_object_ids),
        "column_object_ids_in_object_catalog":len(column_object_ids&object_ids)}
     table_maps={}
+    aux_claims=set()
     table_source=source_columns(names,schemas,"SYSTAB")
-    if table_source and tuple(c["name"] for c in table_source)==TABLE_FIELDS:
-        base=table_source[:-2]
-        table_schema=base[:14]+bitmap_fields()+base[14:]
+    table_schema=schemas.get(1)
+    if not (table_schema and names.get(1)=="ISYSTAB" and
+            "tab_page_list" in {c["name"] for c in table_schema}):
+        table_schema=None
+        if table_source and tuple(c["name"] for c in table_source)==TABLE_FIELDS:
+            base=table_source[:-2]
+            table_schema=base[:14]+bitmap_fields()+base[14:]
+    if table_schema:
         rows=[];counts=Counter()
         for p in owner_pages.get(1,[]):
-            if p.kind>=17:continue
-            for _,row,t in p.rows():
+            for _,row,t in live_rows(p,targets,stubs):
                 if not t:counts["untrusted"]+=1;continue
                 rec=exact_walk(row,table_schema)
                 if rec is None or names.get(rec["table_id"])!=rec["table_name"]:
                     counts["unclassified"]+=1;continue
+                if "tab_page_list" in rec:
+                    rec["allocation_bitmap"]=rec["tab_page_list"]
+                    rec["long_value_bitmap"]=rec["ext_page_list"]
                 rows.append((rec["table_id"],rec))
         counts["typed_records"]=len(rows)
         table_maps=dict(counts)
-        table_maps.update(audit_maps(rows,pages,{k:{p.pn for p in v} for k,v in owner_pages.items()}))
+        expected_tables={k:{p.pn for p in v} for k,v in owner_pages.items()}
+        # Native auxiliary metadata pages lack marker-4 row headers.
+        # Identify the two observed markers from the owning catalog map;
+        # report them separately, never reinterpret them as typed rows.
+        # Do not use claimed auxiliary pages to hide free/map conflicts.
+        free_conflicts=set()
+        for key,rec in rows:
+            for field in ("allocation_bitmap","long_value_bitmap"):
+                try:claimed=read_bitmap(pages,rec[field]).pages
+                except BitmapError:continue
+                for pn in claimed:
+                    if allocation and pn in allocation.free_pages:
+                        free_conflicts.add(pn)
+                    if pn in pages or pn in headers or not 0<pn<len(data)//4096:
+                        continue
+                    if allocation and pn in allocation.free_pages:continue
+                    try:h=head_sectors(data,pn,1)
+                    except MapError:continue
+                    if data[pn*4096+0xff2]&0xbf==5 and h[16] in (11,20):
+                        expected_tables.setdefault(key,set()).add(pn)
+                        aux_claims.add(pn)
+        table_maps.update(audit_maps(rows,pages,expected_tables))
+        table_maps["claimed_auxiliary_metadata_pages"]=len(aux_claims)
+        table_maps["free_page_claim_conflicts"]=len(free_conflicts)
+    # Bootstrap catalog owner 1 is described by separate marker-20 maps
+    # rather than self-referential row descriptors. Match their union to
+    # independent live headers. Marker-21's purpose remains unclassified,
+    # but its sparse payload and index references can be checked.
+    special=Counter()
+    bootstrap=set()
+    metadata=Counter()
+    unclassified=0
+    all_claimed=set(pages)|set(headers)|aux_claims
+    if allocation:
+        all_claimed|=allocation.free_pages|allocation.map_pages|{0}
+        for pn in range(1,allocation.page_count):
+            if pn in all_claimed:continue
+            try:h=head_sectors(data,pn)
+            except MapError:
+                unclassified+=1;continue
+            typ=data[pn*4096+0xff2]&0xbf
+            marker=h[16]
+            metadata[(typ,marker)]+=1
+            if (typ,marker) not in ((8,20),(5,21)):continue
+            try:bm,_=decode_bitmap_prefix(h[24:])
+            except BitmapError:
+                special["undecodable"]+=1;continue
+            if typ==8:
+                bootstrap.update(bm.pages)
+                special["bootstrap_maps"]+=1
+            else:
+                special["marker21_maps"]+=1
+                special["marker21_index_references"]+=len(bm.pages&headers.keys())
+                special["marker21_references"]+=len(bm.pages)
+        special["bootstrap_mapped_pages"]=len(bootstrap)
+        expected_bootstrap={p.pn for p in owner_pages.get(1,[])}
+        special["bootstrap_exact"] = int(bool(bootstrap) and bootstrap==expected_bootstrap)
+        special["bootstrap_free_conflicts"]=len(bootstrap&allocation.free_pages)
     missing={owner for owner in owner_pages if owner>=3 and (owner not in names or not schemas.get(owner))}
     return {"system_catalogs":catalog_counts,"missing_owner_count":len(missing),
             "missing_owners_with_schema_hypothesis":len(missing&derived.keys()),
             "index_header_count":len(headers),"cross_checks":link_checks,
             "index_maps":audit_maps(index_records,pages,expected,index=True),
-            "table_maps":table_maps,"native_free_page_map_decoded":False,
+            "table_maps":table_maps,"forwarding":forward_counts,
+            "native_free_page_map_decoded":allocation is not None,
+            "allocation": {"free_pages":len(allocation.free_pages) if allocation else 0,
+                           "regional_maps":len(allocation.map_pages) if allocation else 0,
+                           "stale_row_headers":stale_rows,"stale_index_headers":stale_indexes,
+                           "unclassified_headers":unclassified,
+                           "metadata_headers":{f"{typ}:{marker}":count for (typ,marker),count in metadata.items()},
+                           "physically_accounted_pages":len(all_claimed)+sum(metadata.values()),
+                           "special_bitmaps":dict(special)},
             "native_catalog_complete":False}
 
 if __name__=="__main__":
