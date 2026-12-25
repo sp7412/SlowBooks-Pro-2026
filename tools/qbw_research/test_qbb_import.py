@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import random
+import sqlite3
+from contextlib import closing
+import hashlib
 import struct
 import tempfile
 import unittest
@@ -23,6 +26,7 @@ def wrap(
     sector=512,
     compression=b"Compression_Format=Deflate_ZLIB;Version=1;",
     compressed=None,
+    nested=None,
 ):
     """Make an in-memory test vector with mini streams, ordinary FAT and optional DIFAT."""
     company = zlib.compress(data) if compressed is None else compressed
@@ -60,7 +64,13 @@ def wrap(
 
     header = stream("Compression_Header", compression, left=2, right=3)
     body = stream("file_COMPANY_FILE", company)
-    note = stream("uninterpreted_stream", b"omitted")
+    if nested is not None:
+        note = entry("uninterpreted_stream", 1, 0, 0, child=4)
+        note += stream("nested.bin", nested, left=5)
+        note += stream("empty", b"", color=0)
+        note += bytes(256)
+    else:
+        note = stream("uninterpreted_stream", b"omitted")
     root = entry("Root Entry", 5, allocate(minis), len(minis), child=1)
     per = sector // 4
 
@@ -137,6 +147,79 @@ class Containers(unittest.TestCase):
                         qbb.inspect(self.source, destination=self.out)
                     self.assertEqual(self.out.read_bytes(), b"other")
                     self.out.unlink()
+
+    def test_auxiliary_bundle(self):
+        private = self.source.with_suffix(".qbb.sqlite")
+        for sector in (512, 4096):
+            for nested in (b"private", image(34)):
+                raw = wrap(image(50), sector=sector, nested=nested)
+                self.source.write_bytes(raw)
+                report = qbb.inspect(self.source, bundle=private)
+                self.assertEqual(report["auxiliary_streams_preserved"], 2)
+                self.assertEqual(report["auxiliary_streams_omitted"], 0)
+                self.assertEqual(report["auxiliary_bytes"], len(nested))
+                self.assertNotIn("nested", str(report))
+                with closing(sqlite3.connect(private)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT * FROM manifest").fetchone(),
+                        (1, hashlib.sha256(raw).hexdigest()),
+                    )
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT parent,name,raw FROM entries WHERE id=4"
+                        ).fetchone(),
+                        (3, "nested.bin", nested),
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT raw FROM entries WHERE id=5").fetchone(),
+                        (b"",),
+                    )
+                    self.assertEqual(
+                        zlib.decompress(
+                            db.execute("SELECT raw FROM entries WHERE id=2").fetchone()[
+                                0
+                            ]
+                        ),
+                        image(50),
+                    )
+                with self.assertRaises(FileExistsError):
+                    qbb.inspect(self.source, bundle=private)
+                private.unlink()
+        self.source.write_bytes(wrap(image(), compressed=b"broken"))
+        with self.assertRaises(qbb.BackupError):
+            qbb.inspect(self.source, bundle=private)
+        self.assertFalse(private.exists())
+
+    def test_split_zlib_boundary_and_cap(self):
+        import io
+
+        data = image(32)
+        stream = zlib.compress(data)
+        for pieces in ([stream[:1], stream[1:-1], stream[-1:]], [stream]):
+            out = io.BytesIO()
+            self.assertEqual(qbb._unpack(pieces, out, len(data))[0], len(data))
+            self.assertEqual(out.getvalue(), data)
+        for parts in ([stream, b"x"], [stream[:-1]], [stream, stream]):
+            with self.assertRaises(qbb.BackupError):
+                qbb._unpack(parts, io.BytesIO(), len(data))
+        with self.assertRaises(qbb.BackupError):
+            qbb._unpack([stream], io.BytesIO(), len(data) - 1)
+
+    def test_large_expansion_is_opt_in(self):
+        prefix = image()[:32]
+        encoder = zlib.compressobj()
+        chunks = [encoder.compress(prefix)]
+        for _ in range(64):
+            chunks.append(encoder.compress(bytes(1024 * 1024)))
+        chunks.extend((encoder.compress(bytes(4096 - len(prefix))), encoder.flush()))
+        self.source.write_bytes(wrap(b"", compressed=b"".join(chunks)))
+        for limit in (qbb.LIMIT, qbb.MAX_BACKUP + 1):
+            with self.assertRaises(qbb.BackupError):
+                qbb.inspect(self.source, destination=self.out, limit=limit)
+            self.assertFalse(self.out.exists())
+        report = qbb.inspect(self.source, destination=self.out, limit=qbb.LIMIT * 2)
+        self.assertEqual(self.out.stat().st_size, qbb.LIMIT + 4096)
+        self.assertEqual(report["company_bytes"], qbb.LIMIT + 4096)
 
     def test_difat(self):
         data = image(1810)

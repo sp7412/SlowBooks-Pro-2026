@@ -12,7 +12,7 @@ PAGE = 4096
 LIMIT = 64 * 1024 * 1024
 MARK = b"Sybase Inc., Copyright (c)20"
 
-def snapshot(source, target):
+def snapshot(source, target, *, limit=LIMIT):
     # Reject special files and symlinks; bound input even if it grows.
     original = os.lstat(source)
     if not stat.S_ISREG(original.st_mode):
@@ -20,13 +20,13 @@ def snapshot(source, target):
     fd = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "rb") as src, open(target, "xb") as dst:
         before = os.fstat(src.fileno())
-        if not os.path.samestat(original, before) or before.st_size > LIMIT:
-            raise ValueError("expected regular file of at most 64 MiB")
+        if not os.path.samestat(original, before) or before.st_size > limit:
+            raise ValueError("expected regular file within snapshot limit")
         digest = hashlib.sha256()
         size = 0
         while chunk := src.read(65536):
             size += len(chunk)
-            if size > LIMIT:
+            if size > limit:
                 raise ValueError("input exceeds limit")
             digest.update(chunk)
             dst.write(chunk)
