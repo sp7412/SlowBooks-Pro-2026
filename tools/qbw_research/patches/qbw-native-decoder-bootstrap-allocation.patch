@@ -1,0 +1,426 @@
+--- a/decoder/page11.py
++++ b/decoder/page11.py
+@@ -12,7 +12,7 @@
+ Sector 7 (0xE00..0xFF0) needs the learned correction rows (sector7.py).
+ Without a row for the page's rotation, bytes from 0xE00 on are untrusted.
+ """
+-from rowpage11 import logical_page
++from rowpage11 import logical_page, find_r0, sector_rotation
+ 
+ PAGE = 4096
+ ROW_PAGE_TYPES = (5, 7)  # trailer type byte, 0x40 bit cleared ('E', 'G')
+@@ -56,11 +56,27 @@
+     """Yield row pages; c7 = load_c7(...) enables sector 7."""
+     for pn in range(1, len(data) // PAGE):
+         raw = data[pn * PAGE:(pn + 1) * PAGE]
+-        if raw[0xFF2] & 0xBF not in ROW_PAGE_TYPES:
++        physical_type = raw[0xFF2] & 0xBF
++        if physical_type == 1:
++            # Bootstrap owner-1/2 catalog rows share the physical index
++            # type. Require the independent row marker and owner anchor.
++            r0 = find_r0(raw[:512], pn)
++            if r0 is None:
++                continue
++            rot = sector_rotation(r0, 0, 0 if pn & 1 else 1)
++            head = raw[rot:512] + raw[:rot]
++            if head[16] != 4 or int.from_bytes(head[24:28], "little") not in (1, 2):
++                continue
++        elif physical_type not in ROW_PAGE_TYPES:
+             continue
+         res = logical_page(raw, pn, c7=c7)
+         if res is None or res[0][16] != 4:
+             continue
+         p = Page(pn, res[0], res[1])
++        if physical_type == 1 and (
++            not 0 < p.slot_count <= (ROW_END - 28) // 2
++            or not all(t for _, _, t in p.rows())
++        ):
++            continue
+         if kinds is None or p.kind in kinds:
+             yield p
+--- a/decoder/schema11.py
++++ b/decoder/schema11.py
+@@ -22,8 +22,8 @@
+ # decoder-fix: domain 19 is a 1-byte unsigned tinyint (every domain-19 column
+ # in the catalog has width 1); upstream read 4 bytes, which broke spt_* rows.
+ FIXED = {1: 2, 22: 2, 2: 4, 19: 1, 21: 4, 20: 8, 23: 8, 4: 4, 5: 8, 24: 1, 6: 4, 13: 8, 14: 8}
+-TEXT = {7, 8, 9, 10, 11, 12, 28}
+-BINARY = {11, 12, 28}  # long values of these domains hold binary data (NOTES F14)
++TEXT = {7, 8, 9, 10, 11, 12, 28, 31}
++BINARY = {11, 12, 28, 31}  # domain 31 = catalog page-list bitmap; long descriptor  # long values of these domains hold binary data (NOTES F14)
+ NUMERIC = {3, 27}
+ DOMAINS = set(FIXED) | TEXT | NUMERIC
+ 
+@@ -139,8 +139,16 @@
+     return (-val if ctrl & 0x80 else val), o + 2 + k
+ 
+ 
+-def read_text(r, o, width, *, extended_255=False):
++def read_text(r, o, width, *, extended_255=False, short_binary=False):
+     b = r[o]
++    if short_binary and extended_255 and width <= 255 and b == 0x80:
++        # Observed short binary columns can also use an out-of-row
++        # descriptor (zero prefix). Only try after ordinary decoding fails.
++        d = r[o+1:o+14]
++        if len(d) == 13 and d[0] == 0:
++            ref = LongRef(b"", *struct.unpack("<xIIHH", d))
++            if 0 < ref.total <= width and ref.page:
++                return ref, o+14
+     if (width > 255 or (extended_255 and 0 <= width <= 255)) and b == 0xFF:
+         n = int.from_bytes(r[o + 1:o + 3], "big")
+         if width <= 255 and n > width:
+@@ -187,7 +195,7 @@
+     if dom in NUMERIC:
+         return read_numeric(r, o)
+     if dom in TEXT:
+-        return read_text(r, o, col["width"], extended_255=extended_255)
++        return read_text(r, o, col["width"], extended_255=extended_255, short_binary=dom in BINARY)
+     raise ValueError(f"domain {dom}")
+ 
+ 
+--- a/decoder/export11.py
++++ b/decoder/export11.py
+@@ -19,6 +19,8 @@
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from catalog11 import catalog  # noqa: E402
++from dbspace11 import free_map, superblock, MapError  # noqa: E402
++from forward11 import forwarding, live_rows  # noqa: E402
+ from page11 import iter_pages  # noqa: E402
+ from rowpage11 import load_c7  # noqa: E402
+ from schema11 import LongRef, TEXT, chunk_slots, load_names, load_schema, resolve_long, recover_single_compressed, walk  # noqa: E402
+@@ -63,6 +65,17 @@
+     # logical page for long-value resolution, so reuse those same pages
+     # for both catalog walks rather than decoding the file three times.
+     pages = {p.pn: p for p in iter_pages(data, c7=c7)}
++    try:
++        superblock(data)
++    except MapError:
++        allocation = None  # older/unrecognized files retain legacy behavior
++    else:
++        # A recognized layout with a broken allocation page must fail
++        # closed rather than silently exporting stale records.
++        allocation = free_map(data)
++    if allocation is not None:
++        for pn in allocation.free_pages:
++            pages.pop(pn, None)
+     names = load_names(data, c7, pages=pages.values())
+     schema = load_schema(data, c7, pages=pages.values())
+     # decoder-fix: read the SYSTABLE rows from the un-rotated pages (with
+@@ -70,22 +83,29 @@
+     # straddle a rotation boundary; fall back to the raw scan per table.
+     counts = {r["table_id"]: r["rows"] for r in catalog(data)}
+     counts.update({r["table_id"]: r["rows"] for r in catalog11.catalog_pages(pages.values())})
++    # Keep low-level system/security catalogs out of the accounting export.
++    # They can contain credentials and engine-internal data. The structural
++    # audit reports aggregate results separately.
++    bootstrap_pages = [
++        p for p in pages.values() if p.owner == 1 and
++        p.pn * 4096 + 0xFF2 < len(data) and
++        data[p.pn * 4096 + 0xFF2] & 0xBF == 1
++    ]
++    bootstrap_ids = set(load_names(data, c7, pages=bootstrap_pages)) if bootstrap_pages else set()
++    targets, stubs, forward_report = forwarding(pages)
++    target_pages = {pn for pn, _ in targets}
+     # Group page references (not row dictionaries) in their original order.
+     # This bounds export memory to logical pages, schema, chunk identifiers
+     # and the current row, rather than hundreds of thousands of Python dicts.
+     by_table = {}
+     for p in pages.values():
+-        # Native allocation and long-value maps independently distinguish
+-        # dedicated chunk pages (kinds 0x11..0x14) from table row pages.
+-        # Keep all pages for chunk resolution but never interpret these
+-        # chunk payloads as ordinary typed table rows.
+-        if p.kind < 0x11 and p.owner >= 3 and schema.get(p.owner) and p.owner in names:
++        if ((p.kind < 0x11 or p.pn in target_pages) and p.owner >= 3
++                and p.owner not in bootstrap_ids and schema.get(p.owner)
++                and p.owner in names):
+             by_table.setdefault(p.owner, []).append(p)
+ 
+     def records(p, cols):
+-        for i, row, trusted in p.rows():
+-            if trusted and len(row) == 9 and row[2] & 4:
+-                continue  # forwarding stub, not a live data row
++        for i, row, trusted in live_rows(p, targets, stubs):
+             yield i, walk(row, cols) if trusted else None
+ 
+     # Long-value descriptors can reference rows anywhere in this file.
+@@ -95,7 +115,7 @@
+     chunks = set()
+     for tid, table_pages in by_table.items():
+         cols = schema[tid]
+-        if not any(c["domain"] in TEXT and c["width"] > 255 for c in cols):
++        if not any(c["domain"] in TEXT and (c["width"] > 255 or c["domain"] in (11,12,28,31)) for c in cols):
+             continue
+         for p in table_pages:
+             for _, rec in records(p, cols):
+@@ -104,6 +124,7 @@
+                         if isinstance(v, LongRef):
+                             chunks.update(chunk_slots(pages, v))
+ 
++    forward_report["chunk_target_conflicts"] = len(targets & chunks)
+     failed, partial, row_counts = {}, {}, {}
+ 
+     def values(tid):
+@@ -112,8 +133,7 @@
+         for p in by_table[tid]:
+             for i, rec in records(p, cols):
+                 if rec is None:
+-                    if p.kind < 0x11:
+-                        failed[tid] = failed.get(tid, 0) + 1
++                    failed[tid] = failed.get(tid, 0) + 1
+                     continue
+                 if (p.pn, i) in chunks:
+                     continue
+@@ -148,11 +168,18 @@
+     # One report row per table that exported rows, failed rows, or has a
+     # catalog row count, so a table whose rows all fail still shows up.
+     # Catalog-only ids must be named in ISYSTAB (the tag scan can misread ids).
+-    report = set(row_counts) | set(failed) | (set(counts) & set(names))
++    report = set(row_counts) | set(failed) | ((set(counts) & set(names)) - bootstrap_ids)
+     for tid in sorted(report):
+         db.execute("INSERT INTO _export_report VALUES (?, ?, ?, ?, ?, ?)",
+                    (names.get(tid), tid, row_counts.get(tid, 0), failed.get(tid, 0),
+                     counts.get(tid), partial.get(tid, 0)))
++    db.execute("CREATE TABLE _forwarding_report (metric TEXT PRIMARY KEY, count INTEGER)")
++    db.executemany("INSERT INTO _forwarding_report VALUES (?, ?)", sorted(forward_report.items()))
++    db.execute("CREATE TABLE _allocation_report (metric TEXT PRIMARY KEY, count INTEGER)")
++    db.executemany("INSERT INTO _allocation_report VALUES (?, ?)", (
++        ("verified_layout", int(allocation is not None)),
++        ("free_pages", len(allocation.free_pages) if allocation else 0),
++    ))
+     db.commit()
+     db.close()
+     exported = sum(row_counts.values())
+--- /dev/null
++++ b/decoder/forward11.py
+@@ -0,0 +1,75 @@
++"""Resolve SA11 row forwarding without treating unreferenced long chunks as rows."""
++from collections import Counter
++
++
++def is_stub(row):
++    return len(row) == 9 and bool(row[2] & 4)
++
++
++def forwarding(pages):
++    """Return terminal targets, stub IDs and aggregate validation counts.
++
++    Only ordinary pages can establish root forwarding pointers. A subsequent
++    pointer may appear in an extension page; validate length, ownership,
++    slot existence, row chain, uniqueness and cycles before accepting it.
++    Multiple roots sharing a terminal are ambiguous, so neither is accepted.
++    """
++    roots = {}
++    for pn, p in pages.items():
++        if p.kind >= 17:
++            continue
++        for i, row, trusted in p.rows():
++            if trusted and is_stub(row):
++                roots[pn, i] = (p.owner, row)
++    stubs = set(roots)
++    proposed = {}
++    counts = Counter(stubs=len(roots))
++    for origin, (owner, row) in roots.items():
++        seen = {origin}
++        while True:
++            target = int.from_bytes(row[3:7], "little"), int.from_bytes(row[7:9], "little")
++            if target in seen:
++                counts["cycles"] += 1
++                break
++            seen.add(target)
++            p = pages.get(target[0])
++            if p is None or p.owner != owner:
++                counts["missing_or_cross_owner"] += 1
++                break
++            if not 0 <= target[1] < len(p.slots) or not p.slots[target[1]]:
++                counts["missing_slot"] += 1
++                break
++            found = next(((r, t) for i, r, t in p.rows() if i == target[1]), None)
++            if found is None or not found[1]:
++                counts["untrusted_target"] += 1
++                break
++            row = found[0]
++            if is_stub(row):
++                stubs.add(target)
++                continue
++            proposed[origin] = target
++            break
++    # If an ordinary pointer is itself the destination of another pointer,
++    # it belongs to that chain, not an independently published row.
++    internal = set()
++    for origin, (owner, row) in roots.items():
++        target = int.from_bytes(row[3:7], "little"), int.from_bytes(row[7:9], "little")
++        if target in roots and roots[target][0] == owner:
++            internal.add(target)
++    multiplicity = Counter(t for o, t in proposed.items() if o not in internal)
++    targets = {t for t, count in multiplicity.items() if count == 1}
++    counts["duplicate_roots"] = sum(count for count in multiplicity.values() if count > 1)
++    counts["resolved"] = len(targets)
++    counts["unresolved"] = len(set(roots) - internal) - len(targets)
++    return targets, stubs, dict(counts)
++
++
++def live_rows(p, targets, stubs):
++    """Return ordinary rows plus pointer-proven extension rows, once each."""
++    for i, row, trusted in p.rows():
++        rid = p.pn, i
++        if rid in stubs:
++            continue
++        if p.kind >= 17 and rid not in targets:
++            continue
++        yield i, row, trusted
+--- /dev/null
++++ b/decoder/dbspace11.py
+@@ -0,0 +1,81 @@
++"""SA11 database-wide free-page bitmap, observed layout (read-only).
++
++Page zero is not unrotated. The observed type-9/marker-2 regional map
++pages start at physical page 1 then repeat every 4064 pages. The first
++508-byte LSB-first plane at logical offset 20 maps page numbers starting
++at the map page itself. A set bit marks a free page (even if its stale
++header still resembles a live row or index). Other planes are not used
++to decide allocation.
++"""
++import struct
++from dataclasses import dataclass
++from rowpage11 import find_r0, sector_rotation
++
++PAGE = 4096
++REGION = 4064
++BITMAP_BYTES = REGION // 8
++MAGIC = 0xDA7ABA5E
++
++
++class MapError(ValueError):
++    pass
++
++
++@dataclass(frozen=True)
++class FreeMap:
++    page_count: int
++    map_pages: frozenset
++    free_pages: frozenset
++
++
++def superblock(data):
++    if len(data) < PAGE or len(data) % PAGE:
++        raise MapError("not a whole number of pages")
++    fmt, magic, major, minor, count = struct.unpack_from("<IIHHI", data, 0x10)
++    if fmt != 3 or magic != MAGIC or (major, minor) != (201, 12):
++        raise MapError("unrecognized SA11 superblock")
++    if count != len(data) // PAGE:
++        raise MapError("superblock page count does not match file")
++    return count
++
++
++def head_sectors(data, pn, sectors=7):
++    raw = data[pn*PAGE:(pn+1)*PAGE]
++    if len(raw) != PAGE:
++        raise MapError("missing physical page")
++    r0 = find_r0(raw[:512], pn)
++    if r0 is None:
++        raise MapError("ambiguous page anchor")
++    q = 0 if pn & 1 else 1
++    parts = []
++    for i in range(sectors):
++        sec = raw[i*512:(i+1)*512]
++        rot = sector_rotation(r0, i, q)
++        parts.append(sec[rot:] + sec[:rot])
++    return b"".join(parts)
++
++
++def free_map(data):
++    n = superblock(data)
++    regions = frozenset(range(1, n, REGION))
++    if not regions:
++        raise MapError("missing regional map")
++    free = set()
++    for pn in regions:
++        if data[pn*PAGE+0xff2] & 0xbf != 9:
++            raise MapError("missing type-9 regional map")
++        h = head_sectors(data, pn, 2)
++        if int.from_bytes(h[:4], "little") != pn or h[16] != 2:
++            raise MapError("invalid regional map header")
++        bits = h[20:20+BITMAP_BYTES]
++        for i, value in enumerate(bits):
++            while value:
++                bit = (value & -value).bit_length()-1
++                page = pn+i*8+bit
++                if page >= n:
++                    raise MapError("free bit beyond end of file")
++                if page in regions:
++                    raise MapError("map page marked free")
++                free.add(page)
++                value &= value-1
++    return FreeMap(n, regions, frozenset(free))
+--- /dev/null
++++ b/tests/test_bootstrap_allocation.py
+@@ -0,0 +1,67 @@
++import unittest, struct
++from unittest.mock import patch
++from types import SimpleNamespace
++import dbspace11, forward11, schema11, page11
++
++def row(body, flags=0):
++    return struct.pack("<HB",len(body)+3,flags)+body
++
++def stub(pn,slot=0):
++    return row(struct.pack("<IH",pn,slot),4)
++
++def page(pn,owner,kind,*rows):
++    return SimpleNamespace(pn=pn,owner=owner,kind=kind,slots=[1]*len(rows),rows=lambda:iter((i,r,True) for i,r in enumerate(rows)))
++
++def sample(n=4067):
++    data=bytearray(n*4096)
++    struct.pack_into("<IIHHI",data,0x10,3,dbspace11.MAGIC,201,12,n)
++    for pn in range(1,n,4064):
++        off=pn*4096
++        struct.pack_into("<I",data,off,pn)
++        data[off+16]=2;data[off+0xff2]=9
++    return data
++
++class BootstrapAllocation(unittest.TestCase):
++    def test_free_map_offset_and_base(self):
++        data=sample()
++        data[4096+20+1]=2 # page 1+9=10
++        data[4065*4096+20]=2 # 4066
++        with patch.object(dbspace11,"head_sectors",side_effect=lambda d,p,s=7:d[p*4096:p*4096+s*512]):
++            result=dbspace11.free_map(data)
++            self.assertEqual(result.free_pages,{10,4066})
++            self.assertEqual(result.map_pages,{1,4065})
++            data[4065*4096+20]=4  # outside file
++            with self.assertRaises(dbspace11.MapError):dbspace11.free_map(data)
++            data[4065*4096+20]=1 # self free
++            with self.assertRaises(dbspace11.MapError):dbspace11.free_map(data)
++    def test_unknown_superblock(self):
++        with self.assertRaises(dbspace11.MapError):dbspace11.free_map(bytes(4096))
++    def test_forward_target_and_unrelated_chunk(self):
++        a=page(1,3,4,stub(2));b=page(2,3,17,row(b"abcd"),row(b"junk"))
++        targets,stubs,report=forward11.forwarding({1:a,2:b})
++        self.assertEqual(targets,{(2,0)})
++        self.assertEqual(list(forward11.live_rows(b,targets,stubs)),[(0,row(b"abcd"),True)])
++        self.assertEqual(report["unresolved"],0)
++    def test_forward_wrong_owner_duplicate_cycle(self):
++        for pages in (
++          {1:page(1,3,4,stub(2)),2:page(2,4,17,row(b"abcd"))},
++          {1:page(1,3,4,stub(2),stub(2)),2:page(2,3,17,row(b"abcd"))},
++          {1:page(1,3,4,stub(2)),2:page(2,3,17,stub(1))},
++          {1:page(1,3,4,stub(2,3)),2:page(2,3,17,row(b"abcd"))},
++        ):
++            self.assertEqual(forward11.forwarding(pages)[0],set())
++    def test_forward_chain(self):
++        pages={1:page(1,3,4,stub(2)),2:page(2,3,4,stub(3)),3:page(3,3,17,row(b"abcd"))}
++        self.assertEqual(forward11.forwarding(pages)[0],{(3,0)})
++    def test_short_binary_descriptor(self):
++        fields=[dict(name="binary",domain=11,width=128,nullable=False),dict(name="suffix",domain=21,width=4,nullable=False)]
++        raw=row(b"\x80"+struct.pack("<BIIHH",0,20,7,0,1)+struct.pack("<I",42))
++        self.assertEqual(schema11.walk(raw,fields)["binary"],schema11.LongRef(b"",20,7,0,1))
++        self.assertEqual(schema11.walk(raw,fields)["suffix"],42)
++        self.assertIsNone(schema11.walk(row(b"\x80"+struct.pack("<BIIHH",0,129,7,0,1)+struct.pack("<I",42)),fields))
++    def test_domain31_definition(self):
++        raw=bytearray(44);raw[14:16]=b"\x01Y";struct.pack_into("<IIH",raw,4,1,15,31);struct.pack_into("<I",raw,16,32767)
++        raw[38:44]=b"\x05pages"
++        self.assertEqual(schema11.parse_tabcol(raw)["domain"],31)
++
++if __name__=="__main__":unittest.main()
