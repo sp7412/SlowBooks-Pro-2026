@@ -8,7 +8,7 @@ and the existing SlowBooks research contracts. No vendor engine has validated th
 
 ## Run
 
-Set up the [SA17 reader and synthetic fixtures](SA17.md) first. From
+Set up the [SA17 reader and synthetic fixtures](SA17.md) first, including the pinned sa17 package. From
 `tools/qbw_research`, with FIXTURES pointing to the generated directory, run
 
 ```sh
@@ -23,8 +23,8 @@ python migration_stage.py review "$lab/demo.stage"
 python -m unittest test_migration_stage
 ```
 
-The sample stages seven accounts, five journals, ten lines and two payment
-applications. A supported synthetic `.qbb` can replace the `.qbw`. Only
+The sample stages seven accounts, five journals, ten lines, one customer,
+one vendor, one service item, four documents and two payment applications. A supported synthetic `.qbb` can replace the `.qbw`. Only
 the company stream is examined. Backup auxiliaries are excluded. The
 temporary QBW is checked and closed before the stage is published.
 
@@ -49,10 +49,15 @@ python migration_stage.py stage "$source_sqlite" "$fresh_qbw" "$lab/generator.st
   the counted multiset of Arrow postings, including transaction, line, account
   and exact signed cents. It checks detail and header membership separately.
   It attaches each payment to the unique control line on both sides.
-  The line association is inferred from those unique postings. The reader
-  supplies the document relationship. Multiple matching applications retain
-  their multiplicity. Other fields, including document items, payroll,
-  inventory, taxes and auxiliary records, are outside this projection.
+  The [raw catalog walk](SA17_CATALOG.md) checks the same input digest and
+  reconciles tables, columns, counts, header dates, parties, payment states
+  and signed posting values before staging. It keeps both reciprocal link
+  records in `source_edges` separately from normalized control endpoints.
+  For example, the synthetic invoice's detail target 402 is distinct from
+  its receivables control target 401. Both are preserved. Missing, asymmetric
+  or ambiguous same-amount pairs stop staging. The observed link types 4
+  and 6 belong to this synthetic profile. The private document review below checks a narrow
+  service-item and account-line profile.
 - Both profiles check account hierarchy, distinct source identities, posting
   sides, exact cents, ending balances and application endpoints.
   A duplicate candidate has the same date, kind, reference and multiset of
@@ -66,6 +71,45 @@ python migration_stage.py stage "$source_sqlite" "$fresh_qbw" "$lab/generator.st
   Supply a clean company-scoped read transaction and an explicit mapping to
   report type labels. Roll back the database session after review. No user,
   company or posting permissions are established by the flag or stage.
+
+## SA17 documents and subledgers
+
+New SA17 stages also contain private records of kinds `party`, `item` and
+`document`. The summary's `subledgers` object counts records and checks
+without exposing party names, IDs or amounts. Older stages without these
+fields still support review and discard. Regenerate them from the source to
+run the new checks.
+
+- Preserve customer and vendor IDs, names, parent references, list IDs,
+  activity state, stored balances and aging buckets. Keep service item IDs,
+  names, income account and list references. No destination identities are
+  assigned. Contact details, payroll, inventory, tax detail, bank
+  reconciliation and class or job mapping are outside the profile.
+  `unsupported_scope` describes exclusions regardless of whether such records
+  exist. It does not count omitted source rows.
+- Keep bill, invoice, customer payment and bill-check metadata including
+  number, party, dates, due date, terms, memo, total, open amount, paid state
+  and supporting line details. Compare posted account, target and exact
+  cents against the journal. A positive service line must have an exact
+  quantity times unit rate with no rounding. Stock items, nonzero taxes,
+  ambiguous line types and foreign currency stop this projection.
+- Recompute settlements on both ends of each positive application. Require
+  matching document and payment kinds, party identity and both control
+  postings. Unapplied payments or contradictory paid flags fail. An open
+  invoice or bill needs a due date. Compute current, 1–30, 31–60, 61–90 and
+  over-90-day buckets as of the last posting date. Compare the result by
+  party with the reader's due-date aging report and signed stored balances.
+  Vendors use credit balances in the original debit-positive convention.
+- For the pinned public SA17 example both remaining amounts fall in the
+  1–30-day bucket. The report contains one open invoice, one open bill,
+  two overdue documents, two payments, four detail lines and two aging
+  rows. No amounts or names are printed. Active-stage review repeats the
+  subledger comparisons from the persisted private rows after checking
+  the digest. This does not authenticate a modified database.
+
+The stage preserves these details to facilitate review. It cannot post
+documents, apply payments or create inventory movements. Discard removes
+the private subledger rows in the same transaction as the journals.
 
 ## File lifecycle
 

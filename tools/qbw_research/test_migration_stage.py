@@ -294,3 +294,233 @@ class Registers(unittest.TestCase):
         other.rows = []
         with self.assertRaises(ValueError):
             read()
+
+
+def invoice_projection():
+    def line(key, acct, dr, cr):
+        return dict(source_target_id=key, source_account_id=acct, debit=dr, credit=cr)
+
+    accounts = [
+        dict(source_account_id=i, parent_source_id=None, source_type=kind)
+        for i, kind in enumerate(("Accounts Receivable", "Income", "Bank"), 1)
+    ]
+    invoice = dict(
+        source_transaction_id=1,
+        source_name_id=10,
+        source_kind="Invoice",
+        date="2025-01-01",
+        reference="I",
+        is_paid=False,
+        open_cents=125,
+        lines=[line(11, 1, "2.50", 0), line(12, 2, 0, "2.50")],
+    )
+    payment = dict(
+        source_transaction_id=2,
+        source_name_id=10,
+        source_kind="Payment",
+        date="2025-02-02",
+        reference="P",
+        is_paid=True,
+        open_cents=0,
+        lines=[line(21, 3, "1.25", 0), line(22, 1, 0, "1.25")],
+    )
+    customer = dict(
+        id=10, role="customer", name="private", balance=125, aging=[0, 125, 0, 0, 0]
+    )
+    detail = dict(
+        role="Item",
+        item=5,
+        quantity="0.25",
+        rate="10.00",
+        cents=250,
+        target=12,
+        account=2,
+    )
+    receipt = dict(
+        role="Account",
+        item=None,
+        quantity=None,
+        rate=None,
+        cents=125,
+        target=22,
+        account=1,
+    )
+    docs = [
+        dict(
+            id=1,
+            kind="Invoice",
+            party=10,
+            date=invoice["date"],
+            number="I",
+            due="2025-01-03",
+            paid=False,
+            total=250,
+            open=125,
+            control=11,
+            details=[detail],
+        ),
+        dict(
+            id=2,
+            kind="Payment",
+            party=10,
+            date=payment["date"],
+            number="P",
+            due=None,
+            paid=True,
+            total=125,
+            open=0,
+            control=22,
+            details=[receipt],
+        ),
+    ]
+    sub = dict(party=[customer], item=[dict(id=5, income_account=2)], document=docs)
+    plan = dict(
+        format="qbw-ledger-stage-v1",
+        postable=False,
+        native_compatible=False,
+        accounts=accounts,
+        journals=[invoice, payment],
+        posting_lines=4,
+        application_links_requiring_mapping=1,
+        unmapped_tables={"abmc_transaction_link": 1},
+        subledgers=sub,
+    )
+    links = [
+        dict(
+            transaction_id=1,
+            payment_id=2,
+            target_1_id=11,
+            target_2_id=22,
+            amount_amt="1.25",
+        )
+    ]
+    from migration_catalog import attach_links
+
+    attach_links(
+        [
+            dict(
+                link_id=40,
+                transaction_id=1,
+                transaction_2_id=2,
+                target_1_id=12,
+                target_2_id=22,
+                amount_amt="-1.25000",
+                link_type=4,
+                is_t1_source_bool=False,
+            ),
+            dict(
+                link_id=41,
+                transaction_id=2,
+                transaction_2_id=1,
+                target_1_id=22,
+                target_2_id=12,
+                amount_amt="-1.25000",
+                link_type=4,
+                is_t1_source_bool=True,
+            ),
+        ],
+        plan["journals"],
+        links,
+    )
+    return plan, links
+
+
+class Documents(unittest.TestCase):
+    def test_reject_unpaired_source_edges(self):
+        from migration_catalog import check_links, attach_links
+
+        for field, value in (
+            ("link_id", 40),
+            ("target_2_id", 11),
+            ("amount_amt", "-1.24"),
+            ("link_type", 6),
+            ("is_t1_source_bool", False),
+        ):
+            plan, links = invoice_projection()
+            links[0]["source_edges"][1][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_links(plan["journals"], links)
+        with self.assertRaises(ValueError):
+            attach_links([], plan["journals"], links)
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "demo.stage"
+        scope = patch.dict(os.environ, SLOWBOOKS_QBW_PREVIEW="1")
+        scope.start()
+        self.addCleanup(scope.stop)
+
+    def create(self, plan, links):
+        return stage.create(
+            self.path,
+            plan,
+            "e" * 64,
+            {1: -125, 2: 250, 3: -125},
+            links,
+            profile="sa17-register",
+        )
+
+    def test_document_retention_aging_boundary_and_discard(self):
+        plan, links = invoice_projection()
+        summary = self.create(plan, links)
+        self.assertEqual(summary["subledgers"]["overdue_documents"], 1)
+        self.assertEqual(summary["subledgers"]["aging_rows"], 1)
+        self.assertIn("inventory", summary["unsupported_scope"])
+        self.assertNotIn("private", json.dumps(summary))
+        with closing(sqlite3.connect(self.path)) as db:
+            for kind, expected in plan["subledgers"].items():
+                rows = db.execute(
+                    "SELECT data FROM records WHERE kind=? ORDER BY seq", (kind,)
+                )
+                self.assertEqual([json.loads(data) for data, in rows], expected)
+        stage.rollback(self.path)
+        self.assertEqual(stage.review(self.path)["state"], "discarded")
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM records").fetchall())
+
+    def test_reject_mismatches(self):
+        cases = [
+            ("party", "balance", -125),
+            ("party", "aging", [0, 0, 125, 0, 0]),
+            ("party", "role", "vendor"),
+            ("item", "income_account", 1),
+            ("document", "due", "2025-01-02"),
+            ("document", "control", 12),
+            ("document", "party", 17),
+            ("document", "paid", True),
+            ("document", "total", 252),
+            ("detail", "quantity", "0.25001"),
+            ("detail", "rate", "9.99999999"),
+            ("detail", "target", 11),
+            ("detail", "item", 99),
+            ("link", "amount_amt", "1.26"),
+            ("link", "target_2_id", 21),
+        ]
+        for group, key, value in cases:
+            plan, links = invoice_projection()
+            sub = plan["subledgers"]
+            groups = {k: v[0] for k, v in sub.items()}
+            groups.update(detail=sub["document"][0]["details"][0], link=links[0])
+            groups[group][key] = value
+            with self.subTest(group=group, key=key), self.assertRaises(ValueError):
+                self.create(plan, links)
+            self.assertFalse(self.path.exists())
+
+    def test_review_rechecks_aging_even_with_updated_digest(self):
+        self.create(*invoice_projection())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            data = json.loads(
+                db.execute("SELECT data FROM records WHERE kind='party'").fetchone()[0]
+            )
+            data["aging"] = [125, 0, 0, 0, 0]
+            db.execute(
+                "UPDATE records SET data=? WHERE kind='party'", (stage._json(data),)
+            )
+            summary = db.execute("SELECT summary FROM audit").fetchone()[0]
+            digest = stage._digest(
+                db.execute("SELECT kind,data FROM records ORDER BY seq"), summary
+            )
+            db.execute("UPDATE audit SET digest=?", (digest,))
+        with self.assertRaises(ValueError):
+            stage.review(self.path)

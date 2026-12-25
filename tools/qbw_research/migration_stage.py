@@ -141,6 +141,10 @@ def _rows(plan, source_sha256, balances, applications):
         yield "journal", j
     for link in applications:
         yield "application", link
+    if "subledgers" in plan:
+        for kind in ("party", "item", "document"):
+            for row in plan["subledgers"][kind]:
+                yield kind, row
 
 
 def _digest(records, summary):
@@ -160,6 +164,14 @@ def create(
     report = _validate(plan, balances, applications)
     _require(profile in ("sa17-register", "synthetic-stage"))
     report["profile"] = profile
+    _require(("subledgers" in plan) == (profile == "sa17-register"))
+    if profile == "sa17-register":
+        from migration_documents import check, OMISSIONS
+
+        report["subledgers"] = check(
+            plan["subledgers"], plan["accounts"], plan["journals"], applications
+        )
+        report["unsupported_scope"] = OMISSIONS
     summary = _json(report)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         staged = Path(tmp, "private.stage")
@@ -200,8 +212,23 @@ def _report(events):
         "unmapped_projection_records",
     }
     report = json.loads(events[0][3])
+    extra = set()
+    if "subledgers" in report:
+        from migration_documents import COUNTS, OMISSIONS
+
+        extra = {"subledgers", "unsupported_scope"}
+        _require(
+            report["profile"] == "sa17-register"
+            and report["unsupported_scope"] == OMISSIONS
+            and set(report["subledgers"]) == COUNTS
+            and all(
+                type(value) is int and value >= 0
+                for value in report["subledgers"].values()
+            )
+        )
     _require(
-        set(report) == counts | {"format", "profile", "postable", "native_compatible"}
+        set(report)
+        == counts | extra | {"format", "profile", "postable", "native_compatible"}
         and all(type(report[n]) is int and report[n] >= 0 for n in counts)
         and report["profile"] in ("sa17-register", "synthetic-stage")
         and report["format"] == FORMAT
@@ -250,6 +277,27 @@ def _open(path, discard, compare=None):
                 )
                 == expected
             )
+            if "subledgers" in report:
+                from migration_documents import check
+
+                def records(kind):
+                    return [
+                        json.loads(data)
+                        for data, in db.execute(
+                            "SELECT data FROM records WHERE kind=? ORDER BY seq",
+                            (kind,),
+                        )
+                    ]
+
+                _require(
+                    check(
+                        {k: records(k) for k in ("party", "item", "document")},
+                        [r["account"] for r in records("account")],
+                        records("journal"),
+                        records("application"),
+                    )
+                    == report["subledgers"]
+                )
             if compare is not None:
                 plan = dict(
                     format="qbw-ledger-stage-v1",
@@ -322,6 +370,9 @@ def from_sa17(source, dest):
     with _candidate(source) as (image, _), open_verified(image) as (company, report):
         plan, balances, links = project(company, report)
         digest = report["sha256"]
+        from migration_catalog import check
+
+        check(image, digest, company.table_names(), plan, links)
     return create(dest, plan, digest, balances, links, profile="sa17-register")
 
 

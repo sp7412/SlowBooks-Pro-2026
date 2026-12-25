@@ -226,7 +226,10 @@ def project(company, report):
         )
     _require(len(docs) == report["transactions"] and docs.keys() == registers.keys())
     links = list(_payments(company, docs, control))
+    from migration_documents import extract
+
     plan = dict(
+        subledgers=extract(company, docs, control),
         format="qbw-ledger-stage-v1",
         postable=False,
         native_compatible=False,
