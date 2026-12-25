@@ -14,7 +14,7 @@ from pathlib import Path
 import schema11 as s
 import rowpage11 as rp
 from forward11 import forwarding, live_rows
-from dbspace11 import free_map
+from native_dataset import resolve_dataset
 from export11 import sql_value
 
 
@@ -132,15 +132,23 @@ def quote(name):
 
 def rebuild_rows(filled,pages,db,c7):
     """Return rebuilt logical row buffers, checking all SQL values in order."""
-    allocation=free_map(filled)
-    pages={pn:p for pn,p in pages.items() if pn not in allocation.free_pages}
-    names=s.load_names(filled,c7,pages=pages.values());schema=s.load_schema(filled,c7,pages=pages.values())
+    dataset=resolve_dataset(filled,pages)
+    pages=dataset.pages
+    names,schema=dataset.names,dataset.schemas
     targets,stubs,_=forwarding(pages)
     report=Counter();buffers={};by_table=defaultdict(list);chunks=set()
-    tables={name:tid for name,tid,count,failed,catalog,partial in db.execute("SELECT * FROM _export_report")
-            if count and failed==0 and partial==0 and count==catalog}
-    if len(tables)!=db.execute("SELECT count(*) FROM _export_report WHERE exported>0").fetchone()[0]:
-        raise ReplayError("source export not reconciled")
+    tables={}
+    seen=set()
+    for name,tid,count,failed,catalog,partial in db.execute("SELECT * FROM _export_report"):
+        if (type(count) is not int or count<0 or failed!=0 or partial!=0 or count!=catalog
+                or names.get(tid)!=name or tid in seen or name in tables):
+            raise ReplayError("source export not reconciled with discovered catalog")
+        seen.add(tid)
+        if count:
+            tables[name]=tid
+        elif db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()[0]:
+            if db.execute("SELECT count(*) FROM "+quote(name)).fetchone()[0]:
+                raise ReplayError("unexpected rows in empty source table")
     for p in sorted(pages.values(),key=lambda p:p.pn):
         if p.owner in tables.values():by_table[p.owner].append(p)
     # Determine actual long chunks before matching SQL order.
@@ -232,14 +240,41 @@ def inverse_sector7(lp,r7):
     return unit[:496]
 
 
-def reencode_page(lp,original_fill,pn,c7):
-    """Regenerate a page's rotated sectors using evidenced per-page parameters."""
+def reencode_head(lp,original_fill,pn):
+    """Find each inverse rotation by exact 512-byte equality to source.
+
+    This is an unchanged-source replay, so the source is independent
+    evidence of the inverse. Identically zero/symmetric sectors may admit
+    multiple equivalent shifts; those regenerate the same physical bytes.
+    """
     r0=rp.find_r0(original_fill[:512],pn)
-    if r0 is None:raise ReplayError("missing rotation")
-    q=0 if pn&1 else 1
-    head=b"".join(rotate_right(lp[i*512:(i+1)*512],rp.sector_rotation(r0,i,q)) for i in range(7))
-    r7=rp.sector7_rotation(r0,q)
-    for rr in [r7]+([297 if r7==41 else 41] if r7 in (41,297) else []):
+    if r0 is None or rotate_right(lp[:512],r0)!=original_fill[:512]:
+        raise ReplayError("page anchor or sector zero differs")
+    head=bytearray()
+    for i in range(7):
+        logical=lp[i*512:(i+1)*512]
+        original=original_fill[i*512:(i+1)*512]
+        rot=(original+original[:-1]).find(logical)
+        if not 0<=rot<512:
+            raise ReplayError("no evidenced exact inverse rotation")
+        result=rotate_right(logical,rot)
+        if result!=original:
+            raise ReplayError("inverse rotation differs")
+        head.extend(result)
+    return bytes(head)
+
+
+def reencode_page(lp,original_fill,pn,c7):
+    """Regenerate a page using exact source-byte checks, not a fixed cutoff."""
+    head=reencode_head(lp,original_fill,pn)
+    r0=rp.find_r0(original_fill[:512],pn)
+    # Both parity conventions and both half-sector orientations are
+    # bounded hypotheses; accept only the one reproducing every byte.
+    rotations=set()
+    for q in (0,1):
+        p=(r0-2*((7+q)//2))%512
+        rotations.update((p,(p+256)%512))
+    for rr in sorted(rotations):
         if rr not in c7:continue
         try:plain=inverse_sector7(lp,rr)
         except ReplayError:continue
@@ -251,11 +286,15 @@ def reencode_page(lp,original_fill,pn,c7):
 
 
 def apply_fill(filled,k,steps):
+    if len(filled)%4096 or type(k) is not int or not 0<=k<256:
+        raise ReplayError("invalid fill geometry")
     out=bytearray(filled)
     for pn in range(1,len(out)//4096):
         for si in range(8):
             off=pn*4096+si*512;n=512 if si<7 else 496
-            base=(k+pn+si)&255;step=steps.get((pn+si+1)//2,1)
+            base=(k+pn+si)&255;step=steps.get((pn+si+1)//2)
+            if type(step) is not int or not 0<=step<256:
+                raise ReplayError("missing or invalid fill step")
             out[off:off+n]=bytes((x+base+i*step)&255 for i,x in enumerate(out[off:off+n]))
     return bytes(out)
 
@@ -272,10 +311,7 @@ def replay(filled,pages,db,c7,k,steps,source,destination):
             # 7 and allow no changed byte outside the verified prefix.
             if lp[3584:]!=p.raw[3584:]:
                 raise ReplayError("untrusted sector changed")
-            r0=rp.find_r0(original[:512],pn)
-            if r0 is None:raise ReplayError("missing rotation")
-            q=0 if pn&1 else 1
-            head=b"".join(rotate_right(lp[i*512:(i+1)*512],rp.sector_rotation(r0,i,q)) for i in range(7))
+            head=reencode_head(lp,original,pn)
             rebuilt[off:off+4096]=head+original[3584:]
             report["source_sector7_preserved"]=report.get("source_sector7_preserved",0)+1
         else:
