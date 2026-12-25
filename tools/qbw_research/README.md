@@ -2,6 +2,12 @@
 
 Tracks upstream #1778 (closed not planned). This isolated CLI is not a SlowBooks ledger importer or a genuine QuickBooks writer. No company data or full decoder/generator source archive is included; the generator and native-decoder patches below are reviewable separately. Run `python tools/qbw_research/qbw_research.py INPUT.qbw` for a bounded snapshot, SHA-256 and conservative header classification. A SQL Anywhere fingerprint is not proof of native compatibility.
 
+## Current entry points
+
+- For this checkout alone run `python tools/qbw_research/stress_company.py --transactions 20000 --parties 2000`. This builds and checks a logical page plan in memory. The [public CI job](../../.github/workflows/qbw-research.yml) lists its explicit test subset. A passing job says nothing about missing private suites.
+- For physical images follow [the nine-catalog writer instructions](NATIVE_COMPANY_WRITER.md). The current [format evidence](QBW_FORMAT.md) and [validation record](NATIVE_WRITER_STATUS.md) distinguish source replay, tagged synthetic envelopes, fresh images, logical checks and engine trials. The newest specifications take precedence over the historical notes below.
+- For the optional administrator panel see [SlowBooks preview](../../docs/qbw-preview.md). Use [SQL Anywhere and Desktop acceptance](QUICKBOOKS_VALIDATION.md) for authorized, disposable lab trials only. No edition has passed.
+
 Optional synthetic round-trip requires a separately obtained, trusted qbsynth installation: `python tools/qbw_research/qbw_research.py INPUT.qbw --synthetic-roundtrip NEW.qbw`. It validates staged accounting data and compares decoded tables before atomically publishing a new file. Existing outputs are refused. Run only on trusted synthetic fixtures in an isolated process; this is not a hardened hostile-file parser. No native QuickBooks support is claimed.
 
 ## Fresh company writer

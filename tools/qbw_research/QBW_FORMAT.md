@@ -1,6 +1,35 @@
-# QBW file format research and bidirectional export (revision 0.2)
+# QBW file format research and bidirectional export (revision 0.3)
 
 **Status: experimental, observed SQL Anywhere 11-era structures. Not a vendor specification.** This document describes the algorithms in the contributed research decoder and the qbsynth v1 writer. No private company file, records, credentials, or calibration material are included. Synthetic compatibility is not evidence of native QuickBooks Desktop compatibility. No production import or export should be enabled based solely on this document.
+
+## Revision 0.3 evidence map
+
+The following scope applies to all sections below, including historical notes. A generated invariant describes this implementation only. Where a field is inferred from a sample, its native meaning remains provisional. The current [writer specification](NATIVE_COMPANY_WRITER.md) supersedes earlier generator defaults.
+
+| Evidence category | Scope and limits |
+| --- | --- |
+| Vendor documented | SQL Anywhere 11.0.1 utility options, critical-page checksums, privileges and log/checkpoint behavior. See [vendor references](QUICKBOOKS_VALIDATION.md#what-the-engine-must-supply). Utility documentation does not specify binary field offsets. |
+| Directly observed | Historical research records the 4096-byte geometry, 512-byte sectors, signatures, row directories, stashed bytes, forwarding slots and observed page kinds. No new genuine file was read in this revision. |
+| Independently reproduced | The public row walker agrees on generated logical data pages, typed values and long chains using supplied schemas. Separate parsers check generated ordinary and extension ownership, index routing, ordering and references. These parsers share research assumptions. Prior physical round trips are recorded separately. |
+| Verified through engine behavior | None for freshly written candidates. Neither the database server nor Desktop has accepted one in this lab. |
+| Provisional hypothesis | Page-zero interpretations, special maps, allocation planes beyond observed free-space patterns, field widths, flag meanings, separator rules, counts and collation weights outside the generated profile. The generated foreign-key catalog and descending convention require vendor trials. |
+| Unknown | Native bootstrap linkage, marker 21 meaning, remaining page classes, integrity and recovery metadata, complete required catalogs, native long keys, additional builds, authentication state and QuickBooks application invariants. Do not synthesize credentials or infer support from a matching fingerprint. |
+
+```text
+SQLite rows + explicit schema
+   |-- ordinary slots --> long descriptors --> extension slots
+   |-- index root --> separator children --> leaf references --> ordinary slots
+   |-- catalog rows <--> page sets and counts (repeat until stable)
+   +-- regional maps + reserved free pages
+                 |
+        logical checks --> physical encoding --> private image
+                                                  |
+                    independent discovery <-------+
+                     |-- ownership + index audit
+                     +-- SQLite multiset comparison --> exclusive publication
+```
+
+For example, two identical records occupy two different physical slots. An index may share their key prefix, but both row references must resolve. Losing one copy fails comparison even if the distinct values agree. For a nullable composite foreign key, the generated simple-match rule exempts a tuple containing NULL. An entirely non-null tuple must appear in the referenced unique key. These are tested writer rules. They do not establish native optimizer or recovery behavior.
 
 ## Evidence levels
 
