@@ -99,3 +99,25 @@ def encode_bitmap(bitmap, *, max_bits=MAX_BITS, max_set_bits=MAX_SET_BITS):
     if pos < words:
         out.extend(struct.pack("<I", (words-pos)<<7))
     return bytes(out)
+
+def decode_bitmap_prefix(raw, *, max_bits=MAX_BITS):
+    """Decode one sparse stream followed by unrelated page payload."""
+    if len(raw)<4:
+        raise BitmapError("short capacity")
+    capacity=int.from_bytes(raw[:4],"little")
+    if capacity>max_bits:
+        raise BitmapError("bitmap capacity exceeds bound")
+    words=(capacity+31)//32
+    pos,offset=0,4
+    while pos<words:
+        if offset+4>len(raw):
+            raise BitmapError("truncated prefix")
+        control=int.from_bytes(raw[offset:offset+4],"little")
+        skip,count=control>>7,control&63
+        if not skip and not count or pos+skip+count>words:
+            raise BitmapError("invalid prefix run")
+        offset+=4+4*count
+        if offset>len(raw):
+            raise BitmapError("truncated literals")
+        pos+=skip+count
+    return decode_bitmap(raw[:offset],max_bits=max_bits),offset
