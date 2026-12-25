@@ -130,3 +130,47 @@ def test_postgres_destination_preview(postgres_lab, review):
         assert result["possible_duplicates"] == 1
         assert result["journals_compared"] == result["closed_period_journals"] == 2
         assert not db.new and not db.dirty and not db.deleted
+
+
+def _check_source(db, plan):
+    from slowbooks_source import review_source
+
+    before = db.query(Transaction).count()
+    result = review_source(db, date(2026, 1, 1))
+    assert result["logical_only"] and not result["engine_verified"]
+    assert result["journals"] == 1 and result["trial_accounts"] == 2
+    assert result["logical_foreign_values_checked"] == 6
+    assert result["logical_rows_checked"] == db.query(Account).count() + 4
+    assert (
+        result["trial_balance_match"]
+        and result["net_income_match"]
+        and result["balance_sheet_totals_match"]
+    )
+    assert plan["accounts"][0]["name"] not in str(result)
+    assert not db.new and not db.dirty and not db.deleted
+    assert db.query(Transaction).count() == before
+
+
+def test_ledger_projection(db_session, staged, review, monkeypatch):
+    from slowbooks_source import review_source
+    from app.routes.reports import financial
+
+    _check_source(db_session, staged)
+    with pytest.raises(ValueError, match="empty"):
+        review_source(db_session, date(2024, 1, 1))
+    monkeypatch.setattr(
+        financial, "profit_loss", lambda *a, **kw: {"net_income": 12.31}
+    )
+    with pytest.raises(ValueError, match="profit and loss"):
+        review_source(db_session, date(2026, 1, 1))
+    monkeypatch.delenv("SLOWBOOKS_QBW_PREVIEW")
+    with pytest.raises(PermissionError):
+        review_source(db_session, date(2026, 1, 1))
+
+
+def test_postgres_source(postgres_lab, review):
+    _, Session, _ = postgres_lab
+    with Session() as db:
+        plan = _fixture(db, {a.account_number: a for a in db.query(Account)})
+    with Session() as db:
+        _check_source(db, plan)

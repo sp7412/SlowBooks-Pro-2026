@@ -42,3 +42,27 @@ Run `python -m pytest -q tests/test_qbw_preview.py tests/test_qbw_browser.py tes
 | Accounting and audit | `books_check` supplies the independent current-company diagnostic. A future apply step needs an explicit administrator confirmation tied to a revalidated company, source and actor, a single application transaction, duplicate protection and the existing audit hooks. |
 
 Compared with base `7fb04f8`, upstream `release-candidate` at `e6eba271` includes inactive stock in inventory valuation and changes banking, reports and payroll. Recheck valuation against the exact target revision. This preview reads the installed Books Check results and leaves those services unchanged.
+
+## Offline export check for a disposable test company
+
+With the preview flag set, an authorized in-process lab caller can run
+`slowbooks_source.review_source(db, end)` with the research directory on
+PYTHONPATH. Supply a clean, company-scoped SQLAlchemy session in a consistent
+read transaction (repeatable read on PostgreSQL) and an explicit Python date.
+Roll back the caller's transaction after the test. Keep the company quiescent.
+
+This check projects chart IDs and categories, journal IDs and dates, and
+accrual posting IDs, references, debits and credits through the end date.
+It checks balanced entries and compares the original decimal lines against
+the existing trial balance by account, profit and loss net income, and the
+three balance-sheet totals. The period starts at the earliest included entry.
+Report numbers are only comparison inputs, with a conservative cent and range
+check. The writer receives exact source amounts. An empty projection, missing
+reference or disagreement stops the check. An in-memory SQLite projection
+goes through logical construction and readback. The function returns aggregate
+JSON-compatible evidence and a list of omissions. It produces no file.
+
+This limited profile omits names, descriptions, document details, applications,
+cash-basis books, subledgers and other company state. It cannot recreate a
+company or authorize a migration. The tests use the existing journal service
+to set up isolated examples. There is no new web route or transaction writer.
