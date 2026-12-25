@@ -19,9 +19,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
+import re
 from itertools import islice
-from struct import pack_into, unpack_from
+from struct import pack, pack_into, unpack_from
 
 import index_research as codec
 
@@ -103,19 +104,133 @@ def _key_part(v, d, weights):
         raise IndexWriteError("tinyint key value outside row domain")
     if d == 24 and v is not None and (type(v) is not int or v not in (0, 1)):
         raise IndexWriteError("invalid bit key")
-    if d in (6, 13, 14) and isinstance(v, date):
-        v = v.isoformat()
+    if d in (6, 13, 14) and v is not None:
+        v = _temporal(v, d).isoformat()
     return codec.component(v, d)
+
+
+def _temporal(value, domain):
+    if isinstance(value, str):
+        # datetime.fromisoformat silently truncates sub-microsecond precision.
+        if re.search(r"[.,]\d{7}", value):
+            raise IndexWriteError("excess temporal key precision")
+        value = datetime.fromisoformat(value)
+    elif isinstance(value, date) and not isinstance(value, datetime):
+        value = datetime.combine(value, datetime.min.time())
+    if not isinstance(value, datetime) or value.tzinfo is not None:
+        raise IndexWriteError("expected naive temporal key")
+    if domain == 6 and value.time() != datetime.min.time():
+        raise IndexWriteError("non-midnight date key")
+    return value
+
+
+def _inventory(rows, domains, maps, directions):
+    """Sort typed rows independently of component encoding and compression."""
+    expected = []
+    refs = set()
+    for pn, slot, values in rows:
+        ref = (_number(pn), slot)
+        if type(slot) is not int or not 0 <= slot < MAX_SLOTS or ref in refs:
+            raise IndexWriteError("invalid or repeated row reference")
+        refs.add(ref)
+        parts = []
+        for i, (value, domain) in enumerate(zip(values, domains, strict=True)):
+            if value is None:
+                parts.append((False, None))
+                continue
+            if domain in TEXT:
+                if type(value) is not str or len(value) > 246:
+                    raise IndexWriteError("invalid text value")
+                try:
+                    value = bytes(maps[i][c] for c in value)
+                except KeyError:
+                    raise IndexWriteError("missing collation weight") from None
+            elif domain in (6, 13, 14):
+                value = _temporal(value, domain)
+            elif type(value) is not int:
+                raise IndexWriteError("expected integer key")
+            parts.append((True, value))
+        expected.append((tuple(parts), ref))
+    if any(directions):
+        # Stable least-significant-first sorts preserve ascending row IDs
+        # for equal keys independently of how key bytes are complemented.
+        expected.sort(key=lambda item: item[1])
+        for i in reversed(range(len(domains))):
+            expected.sort(key=lambda item, i=i: item[0][i], reverse=directions[i])
+    else:
+        expected.sort()
+    return expected, {pn for pn, _ in refs}
+
+
+def _read_key(key, domains, directions):
+    """Inverse of the generated research profile, independent of codec.component."""
+    payload = key[:-7]
+    if len(key) < 8 or key[-7] != 0x60:
+        raise IndexWriteError("missing row reference")
+    pn, word = unpack_from(">IH", key, len(key)-6)
+    if not pn or word % 2 or word // 2 >= MAX_SLOTS:
+        raise IndexWriteError("invalid row reference")
+    parts = []
+    pos = 0
+
+    def take(width):
+        nonlocal pos
+        if pos + width > len(payload):
+            raise IndexWriteError("truncated index component")
+        pos += width
+        raw = int.from_bytes(payload[pos-width:pos], "big")
+        return raw ^ ((1 << (8*width))-1) if descending else raw
+
+    for domain, descending in zip(domains, directions, strict=True):
+        marker = take(1)
+        if marker == 0x40:
+            parts.append((False, None))
+            continue
+        if marker != 0x60:
+            raise IndexWriteError("invalid component marker")
+        if domain in TEXT:
+            end = payload.find(b"\xff" if descending else b"\0", pos)
+            if end < 0:
+                raise IndexWriteError("unterminated weight string")
+            value = payload[pos:end]
+            if descending:
+                value = bytes(255-x for x in value)
+            pos = end + 1
+        elif domain in (6, 13, 14):
+            minutes = take(4)
+            micros = 0 if domain == 6 else take(4)
+            if micros >= 60_000_000 or domain == 6 and minutes % 1440:
+                raise IndexWriteError("invalid temporal key")
+            try:
+                value = datetime(1600, 2, 29) + timedelta(minutes=minutes, microseconds=micros)
+            except OverflowError:
+                raise IndexWriteError("temporal key exceeds datetime range") from None
+        else:
+            # Width 4 for tinyint is specific to this provisional index profile.
+            width = {1:2, 2:4, 19:4, 20:8, 21:4, 22:2, 23:8, 24:1}[domain]
+            value = take(width)
+            if domain in (1, 2, 20):
+                value -= 1 << (8*width-1)
+            if domain == 19 and value > 255 or domain == 24 and value > 1:
+                raise IndexWriteError("key outside row domain")
+        parts.append((True, value))
+    if pos != len(payload):
+        raise IndexWriteError("extra index component bytes")
+    return tuple(parts), (pn, word // 2)
+
+
+def _directions(domains, descending):
+    if not isinstance(descending, tuple) or (descending and len(descending) != len(domains)) or any(
+            type(direction) is not bool for direction in descending):
+        raise IndexWriteError("descending must be empty or contain one boolean per key column")
+    return descending or (False,) * len(domains)
 
 
 def _keys(rows, domains, collations, unique, descending):
     domains, maps = _check_schema(domains, collations)
     if type(unique) is not bool:
         raise IndexWriteError("unique must be boolean")
-    if not isinstance(descending, tuple) or (descending and len(descending) != len(domains)) or any(
-            type(direction) is not bool for direction in descending):
-        raise IndexWriteError("descending must be empty or contain one boolean per key column")
-    directions = descending or (False,) * len(domains)
+    directions = _directions(domains, descending)
     refs = set()
     keys = []
     for pn, slot, values in rows:
@@ -257,7 +372,7 @@ def _expanded(entries):
             if page != other or b >= MAX_SLOTS or b-a < 2:
                 raise IndexWriteError("invalid duplicate run bounds")
             for slot in range(a, b+1):
-                yield e.key[:-7] + codec.rowid(page, slot)
+                yield e.key[:-2] + pack(">H", slot * 2)
         else:
             raise IndexWriteError("unsupported leaf flag or misplaced fence")
 
@@ -336,6 +451,8 @@ def parse_page(raw, pn, *, internal):
     if type(internal) is not bool:
         raise IndexWriteError("invalid page level")
     used, count, _, _ = _header(raw, pn)
+    if raw[0xff2] != 1:
+        raise IndexWriteError("unexpected generated index trailer")
     # A newly emitted page must contain no historical bytes.
     if (any(raw[4:16]) or any(raw[17:20]) or any(raw[32:36]) or any(raw[40:START])
             or any(raw[START+used:END]) or any(raw[END:END+2]) or any(raw[END+3:])):
@@ -369,6 +486,8 @@ def parse_page(raw, pn, *, internal):
         if entries[-1].flag != FENCE:
             raise IndexWriteError("missing upper fence")
         body = entries[int(entries[0].flag == FENCE):-1]
+        if not body and (len(entries) != 1 or entries[0].key != SENTINEL):
+            raise IndexWriteError("invalid empty leaf")
         if sum(1 for _ in _expanded(body)) != count:
             raise IndexWriteError("invalid expanded leaf count")
     return tuple(entries)
@@ -386,7 +505,14 @@ def validate_index(pages, owner, index, root, depth, domains, rows, *, unique=Fa
     _number(root)
     if type(depth) is not int or not 1 <= depth <= MAX_DEPTH:
         raise IndexWriteError("invalid catalog index depth")
-    expected, distinct, row_pages = _keys(rows, domains, collations, unique, descending)
+    domains, maps = _check_schema(domains, collations)
+    if type(unique) is not bool:
+        raise IndexWriteError("unique must be boolean")
+    directions = _directions(domains, descending)
+    expected, row_pages = _inventory(rows, domains, maps, directions)
+    distinct = sum(i == 0 or row[0] != expected[i-1][0] for i, row in enumerate(expected))
+    if unique and distinct != len(expected):
+        raise IndexWriteError("duplicate key in unique index")
     if set(pages) & (row_pages | set(reserved)):
         raise IndexWriteError("index overlaps data or reserved pages")
     visited = set()
@@ -409,7 +535,7 @@ def validate_index(pages, owner, index, root, depth, domains, rows, *, unique=Fa
                 raise IndexWriteError("upper fence disagrees with ancestor")
             first = last = None
             for k in _expanded(entries[int(low is not None):-1]):
-                if actual_count >= len(expected) or k != expected[actual_count]:
+                if actual_count >= len(expected) or _read_key(k, domains, directions) != expected[actual_count]:
                     raise IndexWriteError("unexpected key, row ID, duplicate or key order")
                 if not (low is None or low < k) or not k < high:
                     raise IndexWriteError("key outside subtree bounds")

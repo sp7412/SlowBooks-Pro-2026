@@ -4,6 +4,7 @@ import sqlite3
 import struct
 import unittest
 from contextlib import closing
+from unittest.mock import patch
 
 import index_research as codec
 import native_index_writer as ix
@@ -267,14 +268,71 @@ class IndexTests(unittest.TestCase):
             t.pages[t.root]=bytes(damaged)
             with self.assertRaises(ValueError):audit(t,rows)
 
+    def test_sqlite_order_by_matches_physical_composite_traversal(self):
+        # Independent ascending reference for integer and NULL ordering.
+        rows = [(73 + i//40, i%40, [None if i%11==0 else (i//8)%7-4, i//13%3])
+                for i in range(2000)]
+        tree = construct(reversed(rows), [1, 21], capacity=96)
+        self.assertGreater(tree.depth, 2)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE fixture(pn INTEGER, slot INTEGER, a INTEGER, b INTEGER)")
+            db.executemany("INSERT INTO fixture VALUES(?,?,?,?)",
+                           ((p, s, *values) for p, s, values in rows))
+            expected = db.execute("SELECT pn, slot FROM fixture ORDER BY a, b, pn, slot").fetchall()
+
+        def traverse(pn, depth):
+            entries = ix.parse_page(tree.pages[pn], pn, internal=depth>1)
+            if depth > 1:
+                for entry in entries:
+                    yield from traverse(entry.child, depth-1)
+            else:
+                for key in ix._expanded(e for e in entries if e.flag != ix.FENCE):
+                    page, word = struct.unpack(">IH", key[-6:])
+                    yield page, word // 2
+
+        self.assertEqual(list(traverse(tree.root, tree.depth)), expected)
+
+    def test_audit_catches_shared_encoder_error(self):
+        rows = group(200)
+        # A monotone, consistently wrong writer can produce flawless routing.
+        original = codec.component
+        with patch.object(codec, "component", lambda v, d: original(v+1, d)):
+            tree = construct(rows, capacity=96)
+            with self.assertRaisesRegex(ValueError, "unexpected key"):
+                audit(tree, rows)
+        with patch.object(codec, "rowid", lambda p, s: struct.pack(">BIH", 96, p+1, s*2)):
+            tree = construct(rows, capacity=96)
+            with self.assertRaisesRegex(ValueError, "unexpected key"):
+                audit(tree, rows)
+
+    def test_audit_does_not_reencode_large_mixed_keys(self):
+        rows = [(100+i//50, i%50, [
+            None if i%5 == 0 else -i, "a"*200 + ("Z" if i%3 else "A"),
+            i%256, i%2, datetime.datetime(2025,1,1,12,0,59,i), 2**64-1-i,
+        ]) for i in range(600)]
+        maps = {1:{"a":10, "A":10, "Z":20}}
+        domains = (20, 7, 19, 24, 14, 23)
+        tree = construct(rows, domains, capacity=768, collations=maps)
+        self.assertGreater(tree.depth, 2)
+        with patch.object(ix, "_keys", side_effect=AssertionError("re-encoded")):
+            self.assertEqual(audit(tree, reversed(rows), domains,
+                                   collations=maps)["key_value_count"], len(rows))
+
+    def test_temporal_truncation_refused(self):
+        for domain in (6, 13, 14):
+            with self.subTest(domain=domain), self.assertRaises(ValueError):
+                construct([(42, 0, ["2020-01-01T00:00:00.0000001"])], [domain])
+
+    def test_strict_generated_trailer_and_empty_fence(self):
+        tree = construct([])
+        for offset, value in ((0xff2, 3), (0xff2, 0x41), (51, 0x60)):
+            raw = bytearray(tree.pages[tree.root])
+            raw[offset] = value
+            with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
+                ix.parse_page(raw, tree.root, internal=False)
+
     def test_anchor_collision_and_ambiguous_threshold_pair(self):
-        try:
-            import rowpage11
-            from native_system_catalog import native_index_headers
-        except ModuleNotFoundError as exc:
-            if exc.name != "rowpage11":
-                raise
-            self.skipTest("requires optional decoder")
+        from native_system_catalog import native_index_headers
 
         # The last byte of the threshold pair reads as page 15 and the
         # first integer key repeats marker 5 exactly 16 bytes after it.

@@ -36,8 +36,6 @@ class CatalogProbeTests(unittest.TestCase):
         self.assertEqual(r["missing_schema_or_name"],{"pages":2,"owners":2,"trusted_slots":2})
         self.assertEqual(r["export_eligible"],{"pages":1,"owners":1})
     def test_header_rotation(self):
-        try:import rowpage11
-        except ModuleNotFoundError: self.skipTest("optional native decoder unavailable")
         raw=bytearray(4096);raw[:4]=(1).to_bytes(4,"little");raw[16]=5
         raw[24:32]=struct.pack("<II",10,3);raw[0xff2]=1
         # Right rotate by 100; decoder uses left rotation.
@@ -45,3 +43,26 @@ class CatalogProbeTests(unittest.TestCase):
         self.assertEqual(index_headers(bytes(4096)+raw),{1:(10,3)})
         raw[0xff2]=5
         self.assertEqual(index_headers(bytes(4096)+raw),{})
+
+    def test_relocated_root_duplicate_and_bad_length(self):
+        raw = rec(66, 12, 102)
+        rows = page(871, (raw, True), (raw, True), (raw + b"x", True))
+        report = root_evidence([rows], {102:(66,12)}, 110, owner_id=871)
+        self.assertEqual(report["candidate_slots"],
+                         {"confirmed":2, "duplicate_confirmed":1, "invalid_length":1})
+        self.assertEqual(report["distinct_confirmed_pages"], 1)
+
+    def test_index_anchor_ambiguity_and_geometry(self):
+        raw = bytearray(4096)
+        raw[0xff2] = 1
+        raw[0] = 1
+        raw[16] = 5
+        raw[24] = 9
+        raw[100:140] = raw[:40]
+        self.assertEqual(index_headers(bytes(4096)+raw), {})
+        raw[136:140] = bytes.fromhex("cc 0e cc 0f")
+        self.assertEqual(index_headers(bytes(4096)+raw), {1:(9,0)})
+        raw[20:22] = raw[120:122] = b"\xff\xff"
+        self.assertEqual(index_headers(bytes(4096)+raw), {})
+        with self.assertRaises(ValueError):
+            index_headers(bytes(4096)+raw[:-1])

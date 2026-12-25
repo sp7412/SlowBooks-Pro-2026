@@ -9,25 +9,11 @@ from collections import Counter, defaultdict
 
 def index_headers(data):
     """Extract only corroborated type-1, marker-5 sector-zero headers."""
-    import rowpage11 as rp
-    headers = {}
-    for pn in range(1,len(data)//4096):
-        page = data[pn*4096:(pn+1)*4096]
-        if page[0xff2] & 0xbf != 1:
-            continue
-        r0 = rp.find_r0(page[:512],pn)
-        if r0 is None:
-            continue
-        rot = r0
-        sec=page[:512]
-        head=sec[rot:]+sec[:rot]
-        if int.from_bytes(head[:4],"little") != pn or head[16]!=5:
-            continue
-        owner=int.from_bytes(head[24:28],"little")
-        index=int.from_bytes(head[28:32],"little")
-        if owner:
-            headers[pn]=(owner,index)
-    return headers
+    from native_system_catalog import native_index_headers
+    # The row decoder resolves ambiguous anchors by looking for marker 4.
+    # Index headers instead require marker 5, including at wrapped anchors.
+    return {pn: pair for pn, pair in native_index_headers(data).items()
+            if data[pn*4096+0xff2] & 0xbf == 1}
 
 
 def root_evidence(pages, headers, page_count, *, owner_id=4):
@@ -56,6 +42,9 @@ def root_evidence(pages, headers, page_count, *, owner_id=4):
             if len(row)<16:
                 counts["short"]+=1
                 continue
+            if int.from_bytes(raw[:2], "little") != len(raw):
+                counts["invalid_length"] += 1
+                continue
             owner=int.from_bytes(row[4:8],"little")
             index=int.from_bytes(row[8:12],"little")
             root=int.from_bytes(row[12:16],"little")
@@ -64,6 +53,8 @@ def root_evidence(pages, headers, page_count, *, owner_id=4):
                 counts["zero"]+=1
             elif owner and headers.get(root)==pair and root<page_count:
                 counts["confirmed"]+=1
+                if root in roots[pair]:
+                    counts["duplicate_confirmed"] += 1
                 roots[pair].add(root)
             elif root>=page_count:
                 counts["out_of_range"]+=1

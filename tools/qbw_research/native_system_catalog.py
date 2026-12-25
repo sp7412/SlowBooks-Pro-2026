@@ -52,14 +52,21 @@ def discover_schemas(names,schemas, *, allow_legacy_views=True):
     # Prefer exact catalog column definitions, including domain 31 maps.
     for owner, name in names.items():
         cols = schemas.get(owner)
-        if name.upper().startswith("ISYS") and cols and [c.get("column_id") for c in cols] == list(range(1, len(cols)+1)):
-            found[owner] = (name.upper(), cols, "native catalog column definitions")
+        if not name.upper().startswith("ISYS"):
+            continue
+        if not cols or [c.get("column_id") for c in cols] != list(range(1, len(cols)+1)):
+            continue
+        if len({c["name"].casefold() for c in cols}) != len(cols):
+            raise ValueError("ambiguous system catalog columns")
+        if any(role == name.upper() for role, _, _ in found.values()):
+            raise ValueError("ambiguous system catalog role")
+        found[owner] = (name.upper(), cols, "native catalog column definitions")
     if not allow_legacy_views:
         return found
     for owner,view in VIEWS.items():
         # Never assign the historical bootstrap ID when the actual catalog
         # identifies the same role at a different owner.
-        if owner in found or any(n.upper()=="I"+view for n in names.values()):continue
+        if owner in names or any(n.upper()=="I"+view for n in names.values()):continue
         source=source_columns(names,schemas,view)
         if not source:continue
         if owner in CORE:
@@ -95,7 +102,8 @@ def native_index_headers(data):
     Do not use the row-page marker-4 disambiguator for index pages.
     Physical type 3 is accepted only through the independent header check.
     """
-    import rowpage11 as rp
+    if len(data) % 4096:
+        raise ValueError("incomplete page in index header scan")
     out={}
     for pn in range(1,len(data)//4096):
         page=data[pn*4096:(pn+1)*4096]
@@ -105,7 +113,7 @@ def native_index_headers(data):
         pos=ring.find(key)
         while 0<=pos<512:
             head=sec[pos:]+sec[:pos]
-            if head[:4]==key and head[16]==5:
+            if head[:4]==key and head[16]==5 and int.from_bytes(head[20:22],"little") <= 4032:
                 owner,index=int.from_bytes(head[24:28],"little"),int.from_bytes(head[28:32],"little")
                 if owner:candidates.append((owner,index,head[36:40]))
             pos=ring.find(key,pos+1)
@@ -125,14 +133,16 @@ def exact_walk(row,cols):
     return result
 
 def read_bitmap(pages,ref):
+    if isinstance(ref,bytes):
+        return decode_bitmap(ref)
+    if ref is None:
+        raise BitmapError("absent bitmap")
     import schema11 as s
     if isinstance(ref,s.LongRef) and ref.usize is None:
         data=s.chunk_bytes(pages,ref)
         if data is None or len(data)<ref.total:
             raise BitmapError("incomplete bitmap")
         return decode_bitmap(data[:ref.total])
-    if isinstance(ref,bytes):
-        return decode_bitmap(ref)
     if isinstance(ref,str):
         try:
             data=b"".join(bytes([ord(c)]) if ord(c)<=255 and ord(c) in s.CP1252_UNDEFINED else c.encode("cp1252") for c in ref)
@@ -143,7 +153,11 @@ def read_bitmap(pages,ref):
 
 def audit_maps(records,pages,expected, *, index=False):
     counts=Counter();claims={};conflicts=set();groups={}
+    seen = set()
     for key,row in records:
+        if key in seen:
+            counts["duplicate_catalog_key"] += 1
+        seen.add(key)
         maps=[]
         for field in ("allocation_bitmap","long_value_bitmap"):
             ref=row[field]
@@ -157,13 +171,16 @@ def audit_maps(records,pages,expected, *, index=False):
         if None in maps:continue
         allocation,longmap=maps
         actual=allocation|longmap
-        if key in groups:
-            if groups[key]!=actual:conflicts.add(key)
-            counts["duplicate_catalog_key"]+=1
-        else:groups[key]=actual
+        if key in groups and groups[key] != (allocation, longmap):
+            conflicts.add(key)
+        groups[key] = (allocation, longmap)
+        overlap = allocation & longmap
+        if overlap:
+            counts["ordinary_extension_overlaps"] += len(overlap)
         if index:
-            counts["roots_in_map"]+=row["root"] in allocation
-        if actual==expected.get(key,set()):counts["exact_page_sets"]+=1
+            counts["roots_in_map"] += row["root"] in allocation - longmap
+        if not overlap and actual == expected.get(key,set()):
+            counts["exact_page_sets"] += 1
         counts["complete_maps"]+=1
         counts["mapped_page_references"]+=len(actual)
         counts["unmatched_map_pages"]+=len(actual-expected.get(key,set()))
@@ -171,6 +188,11 @@ def audit_maps(records,pages,expected, *, index=False):
         for pn in actual:
             if pn in claims and claims[pn]!=key:counts["cross_owner_claims"]+=1
             claims[pn]=key
+    # Groups with a missing catalog record or an incomplete pair cannot
+    # corroborate their headers. Keep null pairs separate from mismatches.
+    counts["headers_without_complete_map"] = sum(
+        len(expected[key]) for key in expected.keys() - groups.keys()
+    )
     counts["conflicting_keys"]=len(conflicts)
     counts["groups"]=len(groups)
     return dict(counts)
@@ -182,7 +204,7 @@ def discover_index_bitmap_fields(records,columns,pages,expected):
     Field positions and identifiers alone are not sufficient. A candidate
     has to decode both sparse streams, put each available physical root in
     the ordinary map only, and agree exactly with independent index headers
-    for at least one index. Tied candidate pairs remain unresolved.
+    for every index. Tied candidate pairs remain unresolved.
     """
     candidates=[c["name"] for c in columns if c.get("domain")==31 or
                 c.get("domain") in (11,12,28) and c.get("width",0)>255]
@@ -199,23 +221,75 @@ def discover_index_bitmap_fields(records,columns,pages,expected):
             try:maps[field]=read_bitmap(pages,rec[field]).pages
             except (BitmapError,KeyError):pass
         entries.append((pair,rec["root"],maps))
-    scores={}
+    # Treat every decoded root and owned page as evidence. A single match
+    # cannot outweigh a contradictory header, invalid stream or missing key.
+    if not entries or len(entries) != len(expected) or {e[0] for e in entries} != set(expected):
+        return None
+    winners = []
     for a,b in permutations(candidates,2):
-        checked=exact=0
-        invalid=False
         for key,root,maps in entries:
-            if a not in maps or b not in maps:continue
+            if a not in maps or b not in maps:
+                break
             ordinary,extension=maps[a],maps[b]
-            if root not in ordinary or root in extension:
-                invalid=True;break
-            checked+=1
-            exact+=int(ordinary|extension==expected.get(key,set()))
-        if not invalid and checked and exact:
-            scores[a,b]=(exact,checked)
-    if not scores:return None
-    best=max(scores.values())
-    winners=[pair for pair,score in scores.items() if score==best]
+            if (root not in ordinary or ordinary & extension
+                    or ordinary | extension != expected[key]):
+                break
+        else:
+            winners.append((a,b))
     return winners[0] if len(winners)==1 else None
+
+
+def audit_links(decoded, schemas, headers):
+    """Cross-check structural identities without exposing catalog values.
+
+    Counts reflect only present records. Missing optional catalogs cannot
+    establish completeness, even if no orphan links are observed.
+    """
+    def keyed(view, *fields):
+        result = {}
+        for row in decoded.get(view, ()):
+            key = tuple(row[field] for field in fields)
+            if any(type(v) is not int for v in key) or key in result:
+                raise ValueError("missing or duplicate system catalog identity")
+            result[key] = row
+        return result
+
+    physical = keyed("SYSPHYSIDX", "table_id", "phys_index_id")
+    logical = keyed("SYSIDX", "table_id", "index_id")
+    objects = keyed("SYSOBJECT", "object_id")
+    keys = keyed("SYSIDXCOL", "table_id", "index_id", "column_id")
+    columns = {(tid, col["column_id"]): col["object_id"]
+               for tid, fields in schemas.items() for col in fields}
+    object_ids = set(columns.values())
+    sequences = set()
+    for (tid, iid, _), row in keys.items():
+        if "sequence" in row:
+            position = (tid, iid, row["sequence"])
+            if position in sequences:
+                raise ValueError("duplicate index column position")
+            sequences.add(position)
+    links = [(tid, row["phys_index_id"]) for (tid, _), row in logical.items()
+             if row["phys_index_id"] is not None]
+    foreign = decoded.get("SYSFKEY", ())
+    return {
+        "physical_root_header_matches": sum(headers.get(row["root"]) == pair
+                                            for pair, row in physical.items()),
+        "physical_indexes": len(physical),
+        "logical_indexes": len(logical),
+        "logical_to_physical_links": len(links),
+        "logical_to_physical_catalog_matches": sum(pair in physical for pair in links),
+        "index_columns": len(keys),
+        "index_column_to_logical_matches": sum((tid, iid) in logical for tid, iid, _ in keys),
+        "index_column_to_schema_matches": sum((tid, cid) in columns for tid, _, cid in keys),
+        "foreign_keys": len(foreign),
+        "foreign_keys_with_both_index_links": sum(
+            (r["foreign_table_id"], r["foreign_index_id"]) in logical and
+            (r["primary_table_id"], r["primary_index_id"]) in logical for r in foreign
+        ),
+        "column_object_ids": len(object_ids),
+        "column_object_ids_in_object_catalog": sum((oid,) in objects for oid in object_ids),
+    }
+
 
 def run_audit(data,pages,names,schemas,c7=None):
     import schema11 as s
@@ -282,19 +356,7 @@ def run_audit(data,pages,names,schemas,c7=None):
         a,b=bitmap_fields
         index_records=[((r["table_id"],r["phys_index_id"]),
                         dict(r,allocation_bitmap=r[a],long_value_bitmap=r[b])) for r in idx_rows]
-    roots={(r["table_id"],r["phys_index_id"]):r["root"] for r in idx_rows}
-    logical=[r for r in decoded.get("SYSIDX",[])]
-    logical_ids={(r["table_id"],r["index_id"]) for r in logical}
-    index_keys=decoded.get("SYSIDXCOL",[])
-    object_ids={r["object_id"] for r in decoded.get("SYSOBJECT",[])}
-    column_object_ids={c["object_id"] for cols in schemas.values() for c in cols}
-    link_checks={
-       "physical_root_header_matches":sum(headers.get(root)==pair for pair,root in roots.items()),
-       "logical_to_physical_catalog_matches":sum((r["table_id"],r["phys_index_id"]) in roots for r in logical if r["phys_index_id"] is not None),
-       "index_column_to_logical_matches":sum((r["table_id"],r["index_id"]) in logical_ids for r in index_keys),
-       "foreign_keys_with_both_index_links":sum((r["foreign_table_id"],r["foreign_index_id"]) in logical_ids and (r["primary_table_id"],r["primary_index_id"]) in logical_ids for r in decoded.get("SYSFKEY",[])),
-       "column_object_ids":len(column_object_ids),
-       "column_object_ids_in_object_catalog":len(column_object_ids&object_ids)}
+    link_checks = audit_links(decoded, schemas, headers)
     table_maps={}
     aux_claims=set()
     table_source=source_columns(names,schemas,"SYSTAB")
