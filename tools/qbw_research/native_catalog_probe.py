@@ -18,7 +18,7 @@ def index_headers(data):
         r0 = rp.find_r0(page[:512],pn)
         if r0 is None:
             continue
-        rot = rp.sector_rotation(r0,0,0 if pn&1 else 1)
+        rot = r0
         sec=page[:512]
         head=sec[rot:]+sec[:rot]
         if int.from_bytes(head[:4],"little") != pn or head[16]!=5:
@@ -30,7 +30,7 @@ def index_headers(data):
     return headers
 
 
-def root_evidence(pages, headers, page_count):
+def root_evidence(pages, headers, page_count, *, owner_id=4):
     """Corroborate owner-4 field layout against independent header bytes.
 
     Treat other slots as unclassified (possible long chunks, stale rows,
@@ -40,7 +40,7 @@ def root_evidence(pages, headers, page_count):
     counts=Counter()
     roots=defaultdict(set)
     for page in pages:
-        if page.owner!=4:
+        if page.owner!=owner_id:
             continue
         for _,raw,trusted in page.rows():
             if not trusted:
@@ -79,7 +79,7 @@ def root_evidence(pages, headers, page_count):
             "native_catalog_complete":False}
 
 
-def coverage(pages,names,schemas):
+def coverage(pages,names,schemas, *, catalog_owners=(1,2)):
     """Count pages/owners omitted by the current normal export.
 
     Trusted slots in excluded pages are *not* necessarily data records.
@@ -87,9 +87,9 @@ def coverage(pages,names,schemas):
     """
     groups=defaultdict(list)
     for p in pages:
-        if p.owner in (1,2):
+        if p.owner in catalog_owners:
             key="catalog_only"
-        elif p.owner<3:
+        elif p.owner<=0:
             key="reserved_or_unknown"
         elif p.owner not in names or not schemas.get(p.owner):
             key="missing_schema_or_name"
@@ -111,13 +111,22 @@ def run(data,c7):
     import schema11
     rp.learn_flip(data)
     rp.learn_d_hints(data,c7)
-    pages=list(page11.iter_pages(data,c7=c7))
-    names=schema11.load_names(data,c7,pages=pages)
-    schemas=schema11.load_schema(data,c7,pages=pages)
+    from native_dataset import resolve_dataset
+    pages={p.pn:p for p in page11.iter_pages(data,c7=c7)}
+    dataset=resolve_dataset(data,pages,require_allocation=False)
+    names,schemas=dataset.names,dataset.schemas
     headers=index_headers(data)
+    if dataset.allocation:
+        headers={pn:v for pn,v in headers.items() if pn not in dataset.allocation.free_pages}
+    owners=[tid for tid,name in names.items() if name.upper()=="ISYSPHYSIDX"]
+    # A missing/ambiguous catalog identity means no root inference.
+    roots=(root_evidence(dataset.pages.values(),headers,len(data)//4096,owner_id=owners[0])
+           if len(owners)==1 else {"native_catalog_complete":False,"catalog_identity_confirmed":False})
     return {"type1_index_headers":len(headers),
-            "coverage":coverage(pages,names,schemas),
-            "root_evidence":root_evidence(pages,headers,len(data)//4096)}
+            "coverage":coverage(dataset.pages.values(),names,schemas,
+                                catalog_owners=(dataset.table_owner,dataset.column_owner)),
+            "root_evidence":roots}
+
 
 
 if __name__=="__main__":
