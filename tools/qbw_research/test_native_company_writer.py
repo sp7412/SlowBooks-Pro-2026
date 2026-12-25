@@ -133,7 +133,7 @@ class CompanyWriterTests(unittest.TestCase):
 
     def test_unsupported_index_kinds_leave_no_output(self):
         self.sql("CREATE TABLE lines(line_id INTEGER, amount_amt TEXT, name TEXT);")
-        for sql in ("(line_id DESC)", "(name COLLATE NOCASE)", "(line_id + 1)",
+        for sql in ("(name COLLATE NOCASE)", "(line_id + 1)",
                     "(amount_amt)", "(name)", "(line_id) WHERE line_id > 0"):
             with self.subTest(sql=sql):
                 self.sql(f"CREATE INDEX bad_key ON lines{sql};")
@@ -142,6 +142,100 @@ class CompanyWriterTests(unittest.TestCase):
         for columns in ([], ["missing"], ["line_id", "line_id"]):
             with self.subTest(columns=columns):
                 self.rejected(indexes=[dict(table="lines", name="invalid", columns=columns)])
+
+    def test_parent_after_child_and_mixed_index_roundtrip(self):
+        self.sql("""
+            CREATE TABLE lines(
+              line_id INTEGER PRIMARY KEY, invoice_id INTEGER, company_id INTEGER,
+              FOREIGN KEY(company_id,invoice_id) REFERENCES Headers(COMPANY_ID,invoice_id));
+            CREATE INDEX mixed ON lines(company_id, invoice_id DESC, line_id);
+            CREATE TABLE headers(
+              invoice_id INTEGER NOT NULL, company_id INTEGER NOT NULL,
+              PRIMARY KEY(company_id,invoice_id)) WITHOUT ROWID;
+            INSERT INTO headers VALUES (7,1),(8,2);
+            INSERT INTO lines VALUES (1,NULL,99),(2,7,1),(3,8,2),(4,7,1);
+        """)
+        result = self.write()
+        self.assertEqual((result["foreign_keys"],result["descending_indexes"]), (1,1))
+        self.assertEqual((result["rows"],result["data_indexes"]), (6,4))
+        self.assertEqual(self.export().execute("SELECT * FROM lines ORDER BY line_id").fetchall(),
+                         [(1,None,99),(2,7,1),(3,8,2),(4,7,1)])
+
+    def test_self_reference_and_declared_unique_constraint(self):
+        self.sql("""
+            CREATE TABLE accounts(
+              account_id INTEGER PRIMARY KEY, alternate_id INTEGER NOT NULL UNIQUE,
+              parent_id INTEGER REFERENCES accounts);
+            CREATE TABLE lines(
+              line_id INTEGER PRIMARY KEY,
+              entry_id INTEGER REFERENCES accounts(alternate_id));
+            INSERT INTO accounts VALUES (1,41,NULL),(2,42,1);
+            INSERT INTO lines VALUES (10,42);
+        """)
+        result = self.write()
+        self.assertEqual(result["foreign_keys"], 2)
+        self.assertEqual(result["data_indexes"], 5)
+
+    def test_missing_parent_and_unsupported_fk_actions_never_publish(self):
+        for reference in ("REFERENCES accounts", "REFERENCES accounts ON DELETE CASCADE",
+                          "REFERENCES accounts ON UPDATE SET NULL",
+                          "REFERENCES accounts DEFERRABLE INITIALLY DEFERRED",
+                          "REFERENCES accounts MATCH FULL"):
+            with self.subTest(reference=reference):
+                self.sql(f"""
+                    DROP TABLE IF EXISTS lines;
+                    DROP TABLE IF EXISTS accounts;
+                    CREATE TABLE accounts(account_id INTEGER PRIMARY KEY);
+                    CREATE TABLE lines(account_id INTEGER {reference});
+                """)
+                if reference == "REFERENCES accounts":
+                    self.sql("INSERT INTO lines VALUES (901);")
+                self.rejected()
+
+    def test_ineligible_foreign_key_targets(self):
+        for key in ("a_id INTEGER UNIQUE", "a_id INTEGER NOT NULL",
+                    "a_id INTEGER PRIMARY KEY DESC", "a_id INTEGER PRIMARY KEY UNIQUE",
+                    "a_id INTEGER NOT NULL, UNIQUE(a_id DESC)"):
+            with self.subTest(key=key):
+                self.sql(f"""
+                    DROP TABLE IF EXISTS lines;
+                    DROP TABLE IF EXISTS accounts;
+                    CREATE TABLE accounts({key});
+                    CREATE TABLE lines(account_id INTEGER REFERENCES accounts(a_id));
+                """)
+                if key == "a_id INTEGER NOT NULL":
+                    self.sql("CREATE UNIQUE INDEX external_unique ON accounts(a_id);")
+                self.rejected()
+
+    def test_declared_text_parent_weights_propagate_to_foreign_keys(self):
+        self.sql("""
+            CREATE TABLE items(name TEXT PRIMARY KEY);
+            CREATE TABLE lines(memo TEXT REFERENCES items(name));
+            INSERT INTO items VALUES('A'),('AB'),('B');
+            INSERT INTO lines VALUES('AB'),('A'),(NULL);
+        """)
+        from verify_company_indexes import verify_company
+        self.rejected()
+        self.rejected(collations={"items":{"PK_items":{"0":{"A":20,"B":20}}}})
+        self.rejected(collations={"items":{"wrong":{"0":{"A":20,"B":30}}}})
+        weights = {"items":{"PK_items":{"0":{"A":20,"B":30}}}}
+        result = self.write(collations=weights)
+        self.assertEqual(result["foreign_keys"],1)
+        report = verify_company(self.target,collations=weights)
+        self.assertEqual(report["foreign_values_checked"],2)
+
+    def test_secondary_and_primary_directions(self):
+        self.sql("""
+            CREATE TABLE journal(
+              transaction_id INTEGER NOT NULL, line_id INTEGER NOT NULL,
+              PRIMARY KEY (transaction_id DESC, line_id ASC));
+            INSERT INTO journal VALUES(2,1),(1,1),(2,4);
+        """)
+        spec = dict(table="journal", columns=["line_id","transaction_id"], name="by_line")
+        for flags in ([True], ["D","A"], [False,0], "DA"):
+            self.rejected(indexes=[dict(spec,descending=flags)])
+        result = self.write(indexes=[dict(spec,descending=[False,True])])
+        self.assertEqual(result["descending_indexes"], 2)
 
     def test_bad_source_precision_or_incomplete_report(self):
         self.sql("CREATE TABLE lines(line_id INTEGER, net_amt, edit_tms TEXT, name TEXT);")

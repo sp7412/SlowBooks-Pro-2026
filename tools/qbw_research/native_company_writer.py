@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 
 from qbsynth.fileio import check_qbw_path, open_sqlite_readonly
@@ -28,6 +29,7 @@ import native_index_writer as ix
 import native_row_writer as rw
 from native_dataset import resolve_dataset
 from native_system_catalog import run_audit
+from verify_company_indexes import parse_collations, _unique_object
 from verified_export import tables, quote, check_native_report, REPORT
 
 STRIDE = 4064
@@ -44,6 +46,13 @@ def require(condition, why):
 
 
 @dataclass(frozen=True)
+class Reference:
+    table: str
+    index: int
+    columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class IndexSpec:
     table: str
     columns: tuple[str, ...]
@@ -52,9 +61,77 @@ class IndexSpec:
     primary: bool = False
     unique: bool = False
     collations: dict = field(default_factory=dict)
+    descending: tuple[bool, ...] = ()
+    foreign: Reference | None = None
 
 
-def _definitions(db, custom, indexes, id_indexes):
+def _definition_names(names, requested):
+    # SQLite identifiers accepted by the writer are ASCII. Retain source case.
+    original = {name.lower():name for name in names}
+    require(all(isinstance(n,str) and n.lower() in original for n in requested),
+            "unknown foreign key table or column")
+    return tuple(original[n.lower()] for n in requested)
+
+
+def _link_foreign_keys(db, source, schemas, parent_keys, add, names):
+    """Bind only unambiguous primary or declared UNIQUE parent constraints.
+
+    PRAGMA foreign_key_list omits deferred enforcement and reports NONE for
+    explicit MATCH clauses. Refuse unsupported semantics before publication.
+    """
+    foreign_count = 0
+    for child in source:
+        groups = defaultdict(list)
+        for row in db.execute(f"PRAGMA foreign_key_list({quote(child)})"):
+            groups[row[0]].append(row)
+        if not groups:
+            continue
+        ddl, = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                          (child,)).fetchone()
+        # SQLite does not implement distinct MATCH modes. A conservative
+        # refusal also covers ambiguous declarations rather than dropping one.
+        require(not re.search(r"\b(?:DEFERRABLE|DEFERRED|MATCH)\b",ddl,re.IGNORECASE),
+                "unsupported deferred or explicit MATCH clause")
+        for group_id, rows in sorted(groups.items()):
+            rows.sort(key=lambda r:r[1])
+            require([r[1] for r in rows] == list(range(len(rows))) and
+                    all(r[2] == rows[0][2] and r[5:] == ("NO ACTION","NO ACTION","NONE")
+                        for r in rows), "unsupported foreign key action or sequence")
+            parent, = _definition_names(source, [rows[0][2]])
+            local = _definition_names(source[child], [r[3] for r in rows])
+            targets = [r[4] for r in rows]
+            if all(n is None for n in targets):
+                eligible = [s for s in parent_keys[parent] if s.primary]
+            else:
+                columns = _definition_names(source[parent],targets)
+                eligible = [s for s in parent_keys[parent] if s.columns == columns]
+            require(len(eligible)==1, "missing or ambiguous referenced primary or UNIQUE constraint")
+            key, = eligible
+            require(not any(key.descending) and len(local)==len(key.columns),
+                    "unsupported referenced key order or arity")
+            child_fields = {c["name"]:c for c in schemas[child]}
+            parent_fields = {c["name"]:c for c in schemas[parent]}
+            for src,dst in zip(local,key.columns,strict=True):
+                a,b = child_fields[src], parent_fields[dst]
+                require(not b["nullable"] and
+                        all(a[k] == b[k] for k in ("domain","width","scale")),
+                        "foreign key needs matching domains and a non-null parent key")
+            name = f"FK_{group_id+1}"
+            while name.casefold() in names[child]:
+                name += "_"
+            add(child, local, name, collations=key.collations,
+                foreign=Reference(parent,key.index,key.columns))
+            foreign_count += 1
+    if foreign_count:
+        try:
+            violation = db.execute("PRAGMA foreign_key_check").fetchone()
+        except sqlite3.DatabaseError as exc:
+            raise CompanyError("SQLite rejected the foreign key definitions") from exc
+        require(violation is None, "source contains an orphan foreign key")
+
+
+def _definitions(db, custom, indexes, id_indexes, collations=None):
+    declared = parse_collations(collations)
     source = tables(db)
     require(source, "snapshot contains no tables")
     if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (REPORT,)).fetchone():
@@ -64,8 +141,10 @@ def _definitions(db, custom, indexes, id_indexes):
     schemas = dict(catalog.SYSTEM)
     specs = []
     names = defaultdict(set)
+    eligible = defaultdict(list)
 
-    def add(table, columns, name, primary=False, unique=False, collations=None):
+    def add(table, columns, name, primary=False, unique=False, collations=None,
+            descending=(), foreign=None):
         require(table in schemas and isinstance(columns, (tuple, list)) and columns,
                 "invalid index table or key")
         require(type(primary) is bool and type(unique) is bool, "invalid index flags")
@@ -73,11 +152,17 @@ def _definitions(db, custom, indexes, id_indexes):
                 and name.casefold() not in names[table], "duplicate or invalid index name")
         require(len(set(columns)) == len(columns) and
                 set(columns) <= {c["name"] for c in schemas[table]}, "unknown or repeated index column")
+        require(isinstance(descending, (tuple,list)) and len(descending) in (0,len(columns)) and
+                all(type(d) is bool for d in descending), "invalid key directions")
         names[table].add(name.casefold())
-        weights = {int(i): m for i, m in (collations or {}).items()}
-        require(len(weights) == len(collations or {}), "duplicate text collation")
-        specs.append(IndexSpec(table, tuple(columns), name, len(names[table]),
-                               primary, unique or primary, weights))
+        direct = (parse_collations({table:{name:collations}})[table,name]
+                  if collations else {})
+        weights = declared.pop((table,name), direct)
+        require(not direct or weights == direct, "conflicting text weights")
+        spec = IndexSpec(table, tuple(columns), name, len(names[table]),
+                         primary, unique or primary, weights, tuple(descending), foreign)
+        specs.append(spec)
+        return spec
 
     for table, key in catalog.PRIMARY.items():
         add(table, key, "PK_" + table, True)
@@ -108,22 +193,40 @@ def _definitions(db, custom, indexes, id_indexes):
                 c["nullable"] = False
         schemas[table] = fields
         pk = tuple(r[1] for r in sorted(info, key=lambda r: r[5]) if r[5])
-        if pk:
-            add(table, pk, "PK_" + table, True)
+        pk_directions = ()
+        indexes_found = []
         for _, name, unique, origin, partial in db.execute(f"PRAGMA index_list({quote(table)})"):
             keys = [r for r in db.execute(f"PRAGMA index_xinfo({quote(name)})") if r[5]]
-            require(not partial and all(r[1] >= 0 and not r[3] and r[4] == "BINARY" for r in keys),
-                    "unsupported partial, expression, descending or collated SQLite index")
-            if origin != "pk":
-                add(table, [r[2] for r in keys], name, unique=bool(unique))
-        if id_indexes and not names[table]:
-            first = next((n for n in cols if n.endswith("_id")), None)
-            if first:
-                add(table, [first], "IX_" + first)
+            require(not partial and keys and
+                    all(r[1] >= 0 and r[4] == "BINARY" for r in keys),
+                    "unsupported partial, expression or collated SQLite index")
+            key_columns = tuple(r[2] for r in keys)
+            directions = tuple(bool(r[3]) for r in keys)
+            if origin == "pk":
+                require(key_columns == pk, "primary key metadata disagrees")
+                pk_directions = directions
+            else:
+                indexes_found.append((name,key_columns,directions,bool(unique),origin))
+        if pk:
+            eligible[table].append(add(table,pk,"PK_"+table,True,descending=pk_directions))
+        for name,key_columns,directions,unique,origin in indexes_found:
+            spec = add(table,key_columns,name,unique=unique,descending=directions)
+            if origin == "u":
+                eligible[table].append(spec)
+    _link_foreign_keys(db, source, schemas, eligible, add, names)
     for spec in indexes:
-        require(spec.get("table") in source and "primary" not in spec,
+        require(isinstance(spec,dict) and spec.get("table") in source and
+                {"name","columns"} <= spec.keys() <=
+                {"name","columns","table","unique","collations","descending"},
                 "extra keys must be secondary indexes on data tables")
         add(**spec)
+    if id_indexes:
+        for table,cols in source.items():
+            if not names[table]:
+                first = next((n for n in cols if n.endswith("_id")), None)
+                if first:
+                    add(table, [first], "IX_" + first)
+    require(not declared, "unused index collation specification")
     return schemas, specs
 
 
@@ -229,7 +332,7 @@ def _table(tid, fields, records, specs, alloc, pages, trees, ordinary, extension
     for spec in specs:
         domains, entries = _keys(fields, spec, positions)
         tree = ix.build_index(tid, spec.index, domains, entries, alloc.take,
-                              unique=spec.unique, collations=spec.collations)
+                              unique=spec.unique, collations=spec.collations, descending=spec.descending)
         trees[tid,spec.index] = tree
         pages.update(tree.pages)
     return total
@@ -322,6 +425,7 @@ def _audit(data, c7, decoded, schemas, specs, trees, ordinary, extension, free,
     require(links["physical_root_header_matches"] == links["logical_to_physical_catalog_matches"]
             == report["index_maps"].get("roots_in_map") == report["index_maps"].get("exact_page_sets")
             == len(trees) == len(specs) and
+            links["foreign_keys_with_both_index_links"] == sum(s.foreign is not None for s in specs) and
             links["index_column_to_logical_matches"] == sum(len(s.columns) for s in specs) and
             links["column_object_ids_in_object_catalog"] == sum(map(len, schemas.values())),
             "incomplete object, key or index relationships")
@@ -363,7 +467,7 @@ def _audit(data, c7, decoded, schemas, specs, trees, ordinary, extension, free,
             logical = {pn: physical.read_index(data,c7,pn) for pn in tree.pages}
             require(logical == tree.pages, "index page readback differs")
             result = ix.validate_index(logical,tid,spec.index,tree.root,tree.depth,domains,entries,
-                                       unique=spec.unique,collations=spec.collations)
+                                       unique=spec.unique,collations=spec.collations,descending=spec.descending)
             require(result["key_value_count"] == tree.key_value_count and
                     result["leaf_page_count"] == tree.leaf_page_count and
                     result["row_count"] == tree.row_count, "index counts differ")
@@ -388,7 +492,7 @@ def _compare(db, path, data, c7, schemas, counts):
 
 
 def write_company(source, destination, *, seed=1, schemas=None, indexes=(),
-                  id_indexes=False, created_at=None):
+                  id_indexes=False, created_at=None, collations=None):
     """Publish only after independent decoding, allocation and value checks."""
     dest = Path(destination)
     check_qbw_path(str(dest), False, inputs=(str(source),))
@@ -397,35 +501,43 @@ def write_company(source, destination, *, seed=1, schemas=None, indexes=(),
             dir=dest.parent, prefix=".company-") as directory:
         db.execute("BEGIN")
         require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "source integrity failed")
-        schemas, specs = _definitions(db,schemas,indexes,id_indexes)
-        header, pages, trees, ordinary, extension, counts, free, passes = _plan(
-            db,schemas,specs,created_at)
-        staged = Path(directory)/"candidate.qbw"
-        with staged.open("xb") as f:
-            os.chmod(staged,0o600)
-            f.write(physical.encode(header,pages,seed))
-            f.flush()
-            os.fsync(f.fileno())
-        raw = staged.read_bytes()
-        require(raw[:PAGE] == header and len(raw) == (1+len(pages))*PAGE, "header or length changed")
-        data,c7,decoded = physical.decode(raw)
-        report = _audit(data,c7,decoded,schemas,specs,trees,ordinary,extension,free,
-                        pages,counts,created_at)
-        _compare(db,Path(directory)/"reopened.sqlite",data,c7,schemas,counts)
-        summary = dict(sha256=hashlib.sha256(raw).hexdigest(), pages=len(raw)//PAGE,
-                       generated=True, engine_verified=False, catalog_passes=passes,
-                       tables=len(counts), rows=sum(counts.values()),
-                       cells=sum(n*len(schemas[k]) for k,n in counts.items()),
-                       system_tables=len(catalog.SYSTEM), indexes=len(trees),
-                       data_indexes=sum(s.table in counts for s in specs),
-                       index_pages=report["index_header_count"],
-                       index_entries=sum(t.row_count for t in trees.values()),
-                       max_depth=max(t.depth for t in trees.values()),
-                       long_pages=sum(map(len,extension.values())), free_pages=len(free),
-                       regional_maps=report["allocation"]["regional_maps"],
-                       record_multiset_match=True)
+        schemas, specs = _definitions(db,schemas,indexes,id_indexes,collations)
+        staged, summary = stage_company(db, directory, schemas, specs, seed, created_at)
         os.link(staged,dest)
         return summary
+
+
+def stage_company(db, directory, schemas, specs, seed, created_at):
+    """Assemble and verify inside a private directory. The caller publishes."""
+    header, pages, trees, ordinary, extension, counts, free, passes = _plan(
+        db,schemas,specs,created_at)
+    staged = Path(directory)/"candidate.qbw"
+    with staged.open("xb") as f:
+        os.chmod(staged,0o600)
+        f.write(physical.encode(header,pages,seed))
+        f.flush()
+        os.fsync(f.fileno())
+    raw = staged.read_bytes()
+    require(raw[:PAGE] == header and len(raw) == (1+len(pages))*PAGE, "header or length changed")
+    data,c7,decoded = physical.decode(raw)
+    report = _audit(data,c7,decoded,schemas,specs,trees,ordinary,extension,free,
+                    pages,counts,created_at)
+    _compare(db,Path(directory)/"reopened.sqlite",data,c7,schemas,counts)
+    summary = dict(sha256=hashlib.sha256(raw).hexdigest(), pages=len(raw)//PAGE,
+                   generated=True, engine_verified=False, catalog_passes=passes,
+                   tables=len(counts), rows=sum(counts.values()),
+                   cells=sum(n*len(schemas[k]) for k,n in counts.items()),
+                   system_tables=len(catalog.SYSTEM), indexes=len(trees),
+                   data_indexes=sum(s.table in counts for s in specs),
+                   foreign_keys=sum(s.foreign is not None for s in specs),
+                   descending_indexes=sum(any(s.descending) for s in specs),
+                   index_pages=report["index_header_count"],
+                   index_entries=sum(t.row_count for t in trees.values()),
+                   max_depth=max(t.depth for t in trees.values()),
+                   long_pages=sum(map(len,extension.values())), free_pages=len(free),
+                   regional_maps=report["allocation"]["regional_maps"],
+                   record_multiset_match=True)
+    return staged, summary
 
 
 def main():
@@ -436,10 +548,11 @@ def main():
     cli.add_argument("--created-at", type=datetime.fromisoformat)
     cli.add_argument("--id-indexes", action="store_true",
                      help="add a nonunique first *_id key to otherwise unindexed data tables")
-    cli.add_argument("--definitions",type=Path,help="JSON object with optional schemas and indexes")
+    cli.add_argument("--definitions",type=Path,help="JSON object with optional schemas, indexes and collations")
     args = cli.parse_args()
-    config = json.loads(args.definitions.read_text(encoding="utf-8")) if args.definitions else {}
-    require(isinstance(config,dict) and set(config) <= {"schemas","indexes"}, "unknown definition")
+    config = (json.loads(args.definitions.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+              if args.definitions else {})
+    require(isinstance(config,dict) and set(config) <= {"schemas","indexes","collations"}, "unknown definition")
     result = write_company(args.source,args.destination,seed=args.seed,created_at=args.created_at,
                            id_indexes=args.id_indexes,**config)
     print(json.dumps(result,sort_keys=True))

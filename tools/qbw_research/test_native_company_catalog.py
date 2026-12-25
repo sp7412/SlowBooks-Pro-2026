@@ -79,6 +79,10 @@ class CatalogTests(unittest.TestCase):
     def test_duplicate_omission_or_orphan(self):
         for name in self.rows:
             with self.subTest(name=name, issue="missing"), self.assertRaises(ValueError):
+                catalog.validate_records({k: v for k, v in self.rows.items() if k != name}, *self.args)
+            if not self.rows[name]:
+                continue
+            with self.subTest(name=name, issue="empty"), self.assertRaises(ValueError):
                 catalog.validate_records(dict(self.rows, **{name: []}), *self.args)
             with self.subTest(name=name, issue="duplicate"), self.assertRaises(ValueError):
                 catalog.validate_records(dict(self.rows, **{name: self.rows[name]*2}), *self.args)
@@ -94,6 +98,93 @@ class CatalogTests(unittest.TestCase):
         rows = catalog.records(*self.args)
         with self.assertRaisesRegex(ValueError, "conflicting page claims"):
             catalog.validate_records(rows, *self.args)
+
+    def test_mixed_column_directions(self):
+        self.spec.descending = (True, False)
+        rows = catalog.records(*self.args)
+        self.assertEqual([r["order"] for r in rows["ISYSIDXCOL"]], ["D", "A"])
+        catalog.validate_records(rows, *self.args)
+        rows["ISYSIDXCOL"][0]["order"] = "A"
+        with self.assertRaises(ValueError):
+            catalog.validate_records(rows, *self.args)
+        for flags in [(True,), (False, 1), None]:
+            self.spec.descending = flags
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                catalog.records(*self.args)
+
+    def foreign_args(self, primary=True, nullable=True):
+        # Child references parent columns 3 and 1 in that order. The parent
+        # is declared after the child, with a different local index ID.
+        schemas = deepcopy(self.schemas)
+        schemas["entries"][1]["nullable"] = nullable
+        schemas["items"] = [
+            dict(name="id", domain=21, width=4, scale=0, nullable=False),
+            dict(name="flag", domain=19, width=1, scale=0, nullable=True),
+            dict(name="kind", domain=1, width=2, scale=0, nullable=False),
+        ]
+        parent = SimpleNamespace(table="items", columns=("kind", "id"), index=2,
+                                 name="identity", primary=primary, unique=True)
+        child = deepcopy(self.spec)
+        child.foreign = SimpleNamespace(table="items", columns=parent.columns, index=2)
+        rows = [(25, 0, (1, 4)), (25, 1, (2, 7))]
+        tree = build_index(len(schemas), 2, [1, 21], rows, lambda n: range(60, 60+n), unique=True)
+        return (schemas, [child, parent], {"entries": 3, "items": 2}, {**self.main, "items": {25}},
+                self.extra, {(1, 1): self.tree, (len(schemas), 2): tree}, *self.args[-2:])
+
+    def test_foreign_key_catalog_links(self):
+        self.assertEqual(catalog.PRIMARY["ISYSFKEY"], ("foreign_table_id", "foreign_index_id"))
+        self.assertEqual(self.rows["ISYSFKEY"], [])
+        for primary in [True, False]:
+            for nullable in [True, False]:
+                with self.subTest(primary=primary, nullable=nullable):
+                    args = self.foreign_args(primary, nullable)
+                    rows = catalog.records(*args)
+                    catalog.validate_records(rows, *args)
+                    self.assertEqual(rows["ISYSFKEY"], [dict(
+                        foreign_table_id=1, foreign_index_id=1, primary_table_id=len(args[0]),
+                        primary_index_id=2, match_type=1, check_on_commit="N", nulls="Y")])
+                    self.assertEqual([(r["index_category"], r["unique"]) for r in rows["ISYSIDX"]],
+                                     [(2, 4), (1, 1) if primary else (3, 2)])
+                    self.assertEqual([r["primary_column_id"] for r in rows["ISYSIDXCOL"]],
+                                     [3, 1, None, None])
+                    raw = encode_row(rows["ISYSFKEY"][0], catalog.SYSTEM["ISYSFKEY"])
+                    if schema11:
+                        self.assertEqual(schema11._walk(raw, catalog.SYSTEM["ISYSFKEY"], max_drop=0),
+                                         rows["ISYSFKEY"][0])
+
+    def test_reject_foreign_key_corruption(self):
+        args = self.foreign_args()
+        original = catalog.records(*args)
+        for name, i, column, bad in [
+                ("ISYSFKEY", 0, "foreign_index_id", 2), ("ISYSFKEY", 0, "primary_table_id", 1),
+                ("ISYSFKEY", 0, "primary_index_id", 3), ("ISYSFKEY", 0, "match_type", 2),
+                ("ISYSFKEY", 0, "check_on_commit", "Y"), ("ISYSFKEY", 0, "nulls", "N"),
+                ("ISYSIDX", 0, "index_category", 3), ("ISYSIDX", 1, "unique", 4),
+                ("ISYSIDXCOL", 0, "primary_column_id", 1), ("ISYSIDXCOL", 1, "sequence", 0),
+                ("ISYSIDXCOL", 2, "primary_column_id", 1), ("ISYSIDXCOL", 3, "order", "D")]:
+            with self.subTest(table=name, column=column), self.assertRaises(ValueError):
+                rows = deepcopy(original)
+                rows[name][i][column] = bad
+                catalog.validate_records(rows, *args)
+
+    def test_reject_ineligible_foreign_keys(self):
+        for change in ("nullable", "width", "missing", "nonunique", "order", "descending"):
+            args = self.foreign_args(primary=False)
+            child, parent = args[1]
+            if change == "nullable":
+                args[0]["items"][0]["nullable"] = True
+            elif change == "width":
+                args[0]["entries"][1]["width"] = 1
+            elif change == "missing":
+                child.foreign.index = 3
+            elif change == "nonunique":
+                parent.unique = False
+            elif change == "order":
+                child.foreign.columns = ("id", "kind")
+            else:
+                child.descending = (True, False)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                catalog.records(*args)
 
     @unittest.skipUnless(schema11, "requires native reader")
     def test_reopen_typed_rows_and_discover_bootstrap_owners(self):

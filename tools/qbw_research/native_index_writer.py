@@ -7,6 +7,13 @@ engine flags and row-id low bits are zero, the generated leaf header count
 is the expanded real row count, and there is no stale page history. These
 choices still require engine testing. Depth counts levels and the catalog
 key-value count excludes the row ID, per the SQL Anywhere 11 SYSPHYSIDX view.
+
+SQL Anywhere 11 SYSIDXCOL documents per-column A/D ordering. Neither that
+view nor the supplied idx_keys.py establishes descending physical bytes.
+For generated trees only, complement a descending component in full. Each
+ascending component is prefix-free for its declared domain, so reversing
+each byte reverses comparison, including NULL placement and text prefixes.
+The ascending row-ID suffix remains an independent tie-breaker.
 """
 from __future__ import annotations
 
@@ -30,6 +37,7 @@ FENCE, OPEN, CLOSE = 0x80, EXPLICIT | 2, EXPLICIT | 1
 THRESHOLDS = bytes.fromhex("cc 0e cc 0f")
 TEXT = frozenset((7, 8, 9, 10))
 SUPPORTED = set(codec.SIGNED) | set(codec.UNSIGNED) | {6, 13, 14} | TEXT
+_REVERSE_BYTES = bytes(range(255, -1, -1))
 MAX_SLOTS = (4092 - 28) // 2
 MAX_DEPTH = 64
 Entry = codec.Entry
@@ -100,10 +108,14 @@ def _key_part(v, d, weights):
     return codec.component(v, d)
 
 
-def _keys(rows, domains, collations, unique):
+def _keys(rows, domains, collations, unique, descending):
     domains, maps = _check_schema(domains, collations)
     if type(unique) is not bool:
         raise IndexWriteError("unique must be boolean")
+    if not isinstance(descending, tuple) or (descending and len(descending) != len(domains)) or any(
+            type(direction) is not bool for direction in descending):
+        raise IndexWriteError("descending must be empty or contain one boolean per key column")
+    directions = descending or (False,) * len(domains)
     refs = set()
     keys = []
     for pn, slot, values in rows:
@@ -115,7 +127,8 @@ def _keys(rows, domains, collations, unique):
         refs.add((pn, slot))
         parts = bytearray()
         for i, (v, dom) in enumerate(zip(values, domains, strict=True)):
-            parts.extend(_key_part(v, dom, maps.get(i)))
+            part = _key_part(v, dom, maps.get(i))
+            parts.extend(part.translate(_REVERSE_BYTES) if directions[i] else part)
             if len(parts) > 248:
                 raise IndexWriteError("index key too wide")
         keys.append(bytes(parts) + codec.rowid(pn, slot))
@@ -264,8 +277,11 @@ def _serialize(node, page, owner, index, mapping):
 
 
 def build_index(owner, index, domains, rows, allocate, *, capacity=CAPACITY, unique=False,
-                reserved=(), collations=None, compress_duplicates=True):
-    """Build an ascending index from (physical row page, slot, key values).
+                reserved=(), collations=None, compress_duplicates=True, descending=()):
+    """Build an index from (physical row page, slot, key values).
+
+    Supply one descending boolean per key column, or () for all ascending.
+    The generated convention sorts NULL first for ASC and last for DESC.
 
     Allocate a whole tree in a single callback. The allocator must supply
     exactly that many fresh page IDs, including the root. Pass reserved map,
@@ -278,7 +294,7 @@ def build_index(owner, index, domains, rows, allocate, *, capacity=CAPACITY, uni
         raise IndexWriteError("compress_duplicates must be boolean")
     if type(capacity) is not int or not 32 <= capacity <= CAPACITY:
         raise IndexWriteError("invalid entry area capacity")
-    keys, distinct, row_pages = _keys(rows, domains, collations, unique)
+    keys, distinct, row_pages = _keys(rows, domains, collations, unique, descending)
     nodes = {i: p for i, p in enumerate(_leaves(keys, capacity, compress_duplicates), 1)}
     leaves = len(nodes)
     level = list(nodes)
@@ -359,7 +375,7 @@ def parse_page(raw, pn, *, internal):
 
 
 def validate_index(pages, owner, index, root, depth, domains, rows, *, unique=False,
-                   collations=None, reserved=()):
+                   collations=None, reserved=(), descending=()):
     """Traverse bytes from the catalog root and verify all reachability.
 
     No grouping, level or leaf metadata from the in-memory builder is used.
@@ -370,7 +386,7 @@ def validate_index(pages, owner, index, root, depth, domains, rows, *, unique=Fa
     _number(root)
     if type(depth) is not int or not 1 <= depth <= MAX_DEPTH:
         raise IndexWriteError("invalid catalog index depth")
-    expected, distinct, row_pages = _keys(rows, domains, collations, unique)
+    expected, distinct, row_pages = _keys(rows, domains, collations, unique, descending)
     if set(pages) & (row_pages | set(reserved)):
         raise IndexWriteError("index overlaps data or reserved pages")
     visited = set()

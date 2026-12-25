@@ -3,7 +3,7 @@
 Field types and primary keys follow the SQL Anywhere 11.0.1 system views
 (https://infocenter.sybase.com/help/topic/com.sybase.help.sqlanywhere.11.0.1/dbreference_en11/rf-system-views.html).
 The on-disk order follows the bootstrap offsets in QBW_FORMAT.md and the
-ISYSTAB, ISYSIDX and ISYSPHYSIDX walks in native_system_catalog. Public
+ISYSTAB, ISYSIDX, ISYSFKEY and ISYSPHYSIDX walks in native_system_catalog. Public
 views are not a specification of the internal database format. This subset
 has no principals, permissions, recovery log, or optimizer history.
 """
@@ -61,13 +61,18 @@ SYSTEM = {
         _column("column_id", 21), _column("order", 7, 1, True),
         _column("primary_column_id", 21, nullable=True),
     ],
-    "ISYSOBJECT": [
-        _column("object_id", 23), _column("status", 19), _column("object_type", 19),
-        _column("creation_time", 13, 8),
+    "ISYSFKEY": [
+        _column("foreign_table_id", 21), _column("foreign_index_id", 21),
+        _column("primary_table_id", 21), _column("primary_index_id", 21),
+        _column("match_type", 19), _column("check_on_commit", 7, 1), _column("nulls", 7, 1),
     ],
     "ISYSDBSPACE": [
         _column("dbspace_id", 1), _column("object_id", 23),
         _column("dbspace_name", 7, 128), _column("store_type", 19),
+    ],
+    "ISYSOBJECT": [
+        _column("object_id", 23), _column("status", 19), _column("object_type", 19),
+        _column("creation_time", 13, 8),
     ],
     "ISYSDBFILE": [
         _column("dbfile_id", 1), _column("dbspace_id", 1), _column("dbfile_name", 7, 128),
@@ -81,16 +86,58 @@ PRIMARY = {
     "ISYSIDX": ("table_id", "index_id"),
     "ISYSPHYSIDX": ("table_id", "phys_index_id"),
     "ISYSIDXCOL": ("table_id", "index_id", "column_id"),
-    "ISYSOBJECT": ("object_id",),
+    "ISYSFKEY": ("foreign_table_id", "foreign_index_id"),
     "ISYSDBSPACE": ("dbspace_id",),
+    "ISYSOBJECT": ("object_id",),
     "ISYSDBFILE": ("dbfile_id",),
 }
+
+
+def _directions(spec):
+    flags = getattr(spec, "descending", ())
+    _require(isinstance(flags, (tuple, list)) and len(flags) in (0, len(spec.columns))
+             and all(type(flag) is bool for flag in flags), "invalid index directions")
+    return tuple("D" if flag else "A" for flag in flags) if flags else ("A",) * len(spec.columns)
+
+
+def _parent_keys(schemas, specs):
+    """Select the referenced non-null unique keys before emitting any index.
+
+    SQL Anywhere 11 CREATE TABLE requires a primary key or UNIQUE constraint.
+    Only an equivalent non-null source key can be represented that way.
+    """
+    indexes = {(s.table, s.index): s for s in specs}
+    _require(len(indexes) == len(specs), "duplicate logical index")
+    fields = {name: {c["name"]: c for c in cols} for name, cols in schemas.items()}
+    targets = set()
+    for child in specs:
+        ref = getattr(child, "foreign", None)
+        if ref is None:
+            continue
+        key = ref.table, ref.index
+        parent = indexes.get(key)
+        _require(parent is not None and (parent.primary or parent.unique)
+                 and getattr(parent, "foreign", None) is None and not child.primary
+                 and not child.unique, "invalid foreign key target or category")
+        _require(child.columns and len(child.columns) == len(set(child.columns))
+                 == len(ref.columns) == len(set(ref.columns))
+                 and tuple(ref.columns) == tuple(parent.columns), "foreign key column mismatch")
+        _require("D" not in _directions(child) + _directions(parent),
+                 "descending foreign key or parent key")
+        for source, target in zip(child.columns, ref.columns, strict=True):
+            a = fields.get(child.table, {}).get(source)
+            b = fields.get(parent.table, {}).get(target)
+            _require(a and b and not b["nullable"] and
+                     all(a[k] == b[k] for k in ("domain", "width", "scale")),
+                     "incompatible foreign key columns")
+        targets.add(key)
+    return targets
 
 
 def records(schemas, specs, counts, ordinary, extension, trees, page_count, created_at):
     """Build one allocation pass. Missing page sets and trees start empty.
 
-    All eight catalogs describe themselves. Object IDs are assigned to
+    All catalogs describe themselves. Object IDs are assigned to
     tables first, then columns, indexes and the sole dbspace. Every pass
     derives these IDs from schema and index order, independently of layout.
     """
@@ -134,19 +181,35 @@ def records(schemas, specs, counts, ordinary, extension, trees, page_count, crea
                 inline_max=None, inline_long=None, lob_index=None,
             ))
 
+    targets = _parent_keys(schemas, specs)
     for spec in specs:
         tid = ids[spec.table]
+        ref = getattr(spec, "foreign", None)
+        directions = _directions(spec)
+        if ref is not None:
+            # SYSFKEY.nulls is the key-level NOT NULL modifier, independent
+            # of the individual column declarations. SQLite has no such
+            # modifier. Immediate MATCH SIMPLE permits partially null keys.
+            result["ISYSFKEY"].append(dict(
+                foreign_table_id=tid, foreign_index_id=spec.index,
+                primary_table_id=ids[ref.table], primary_index_id=ref.index,
+                match_type=1, check_on_commit="N", nulls="Y",
+            ))
         tree = trees.get((tid, spec.index))
+        unique = 1 if spec.primary or spec.unique else 4
+        if not spec.primary and (spec.table, spec.index) in targets:
+            unique = 2  # Referenced UNIQUE constraint.
         result["ISYSIDX"].append(dict(
             table_id=tid, index_id=spec.index, object_id=object_id(5), phys_index_id=spec.index,
-            dbspace_id=0, index_category=1 if spec.primary else 3,
-            unique=1 if spec.primary or spec.unique else 4,
+            dbspace_id=0, index_category=2 if ref is not None else (1 if spec.primary else 3),
+            unique=unique,
             index_name=spec.name, not_enforced="N",
         ))
         for seq, column in enumerate(spec.columns):
             result["ISYSIDXCOL"].append(dict(
                 table_id=tid, index_id=spec.index, sequence=seq,
-                column_id=column_ids[spec.table][column], order="A", primary_column_id=None,
+                column_id=column_ids[spec.table][column], order=directions[seq],
+                primary_column_id=column_ids[ref.table][ref.columns[seq]] if ref is not None else None,
             ))
         # No out-of-line keys or optimizer statistics in fresh trees.
         result["ISYSPHYSIDX"].append(dict(
@@ -205,6 +268,43 @@ def _read_bitmap(value, pages):
     raise ValueError("unresolved catalog bitmap")
 
 
+def _linked_parents(inventory):
+    """Join the reopened rows without consulting the source index specs."""
+    indexes = inventory["ISYSIDX"]
+    links = inventory["ISYSFKEY"]
+    fields = inventory["ISYSTABCOL"]
+    _require(set(links) == {key for key, row in indexes.items() if row["index_category"] == 2},
+             "foreign index and key inventory differ")
+    if not links:
+        return set()
+    parts = {}
+    for (tid, iid, cid), part in inventory["ISYSIDXCOL"].items():
+        seq = part["sequence"]
+        group = parts.setdefault((tid, iid), {})
+        _require(type(seq) is int and seq not in group, "invalid index column sequence")
+        group[seq] = part
+    parents = set()
+    for key, link in links.items():
+        target = link["primary_table_id"], link["primary_index_id"]
+        _require(all(type(v) is int for v in target), "invalid parent index reference")
+        parent = indexes.get(target)
+        _require(parent and (parent["index_category"], parent["unique"]) in ((1, 1), (3, 2))
+                 and indexes[key]["unique"] == 4, "foreign key lacks eligible parent")
+        left, right = parts.get(key, {}), parts.get(target, {})
+        _require(left and set(left) == set(right) == set(range(len(left))),
+                 "incomplete foreign key sequence")
+        for seq, child in left.items():
+            peer = right[seq]
+            a = fields.get((key[0], child["column_id"]))
+            b = fields.get((target[0], peer["column_id"]))
+            _require(a and b and b["nulls"] == "N" and child["order"] == peer["order"] == "A"
+                     and child["primary_column_id"] == peer["column_id"]
+                     and all(a[k] == b[k] for k in ("domain_id", "width", "scale")),
+                     "invalid foreign key column link")
+        parents.add(target)
+    return parents
+
+
 def validate_records(decoded, schemas, specs, counts, ordinary, extension, trees,
                      page_count, created_at, *, pages=None):
     """Check independently decoded records against actual allocations and keys.
@@ -218,6 +318,7 @@ def validate_records(decoded, schemas, specs, counts, ordinary, extension, trees
     _require(set(counts) == set(schemas) - set(SYSTEM), "incomplete data counts")
     _require(set(ordinary) | set(extension) <= set(schemas), "unknown allocation owner")
     inventory = {n: _keyed(n, rows) for n, rows in decoded.items()}
+    parents = _linked_parents(inventory)
     cardinality = {**counts, **{n: len(rows) for n, rows in inventory.items()}}
     ids = {n: tid for tid, n in enumerate(schemas, 1)}
     claimed = set()
@@ -269,13 +370,27 @@ def validate_records(decoded, schemas, specs, counts, ordinary, extension, trees
              "missing or unexpected physical index")
     for spec in specs:
         tid, iid = ids[spec.table], spec.index
+        ref = getattr(spec, "foreign", None)
+        category = 1 if spec.primary else 3
+        unique = 1 if spec.primary or spec.unique else 4
+        if ref is not None:
+            _require(not spec.unique and not spec.primary and len(spec.columns) == len(ref.columns),
+                     "invalid source foreign key")
+            category = 2
+            consume("ISYSFKEY", tid, iid, primary_table_id=ids.get(ref.table),
+                    primary_index_id=ref.index, match_type=1, check_on_commit="N", nulls="Y")
+        elif not spec.primary and (tid, iid) in parents:
+            _require(spec.unique, "referenced index is not unique")
+            unique = 2
         item = consume("ISYSIDX", tid, iid, index_name=spec.name, phys_index_id=iid,
-                       index_category=1 if spec.primary else 3, dbspace_id=0,
-                       unique=1 if spec.primary or spec.unique else 4, not_enforced="N")
+                       index_category=category, dbspace_id=0, unique=unique, not_enforced="N")
         check_object(item, 5)
+        directions = _directions(spec)
         for seq, name in enumerate(spec.columns):
             cid = columns.get((spec.table, name))
-            consume("ISYSIDXCOL", tid, iid, cid, sequence=seq, order="A", primary_column_id=None)
+            target = columns.get((ref.table, ref.columns[seq])) if ref is not None else None
+            consume("ISYSIDXCOL", tid, iid, cid, sequence=seq, order=directions[seq],
+                    primary_column_id=target)
         tree = trees[tid, iid]
         _require((tree.owner, tree.index) == (tid, iid) and tree.root in tree.pages
                  and tree.row_count == cardinality[spec.table], "inconsistent physical tree")

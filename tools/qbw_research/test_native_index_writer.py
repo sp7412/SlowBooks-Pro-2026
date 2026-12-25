@@ -1,7 +1,9 @@
 """Generated physical index tests. Require no company data or source layout."""
 import datetime
+import sqlite3
 import struct
 import unittest
+from contextlib import closing
 
 import index_research as codec
 import native_index_writer as ix
@@ -23,6 +25,19 @@ def audit(tree, rows, domains=(2,), **kwargs):
 
 def group(n):
     return [(p//80+20, p%80, [p%17]) for p in range(n)]
+
+
+def explicit_order(tree):
+    """Read each full row ID directly in tree order without sorting any keys."""
+    def walk(pn, depth):
+        for entry in ix.parse_page(tree.pages[pn], pn, internal=depth > 1):
+            if depth > 1:
+                yield from walk(entry.child, depth-1)
+            elif entry.flag != ix.FENCE:
+                if entry.flag != ix.EXPLICIT:
+                    raise AssertionError("expected uncompressed test entries")
+                yield codec.key_ref(entry.key)
+    return list(walk(tree.root, tree.depth))
 
 
 class IndexTests(unittest.TestCase):
@@ -129,6 +144,68 @@ class IndexTests(unittest.TestCase):
         for c in ({}, {0:{"A":0}}, {0:{"A":1}}, {1:{"A":1}}):
             with self.assertRaises(ValueError):construct(rows,[7],collations=c)
         with self.assertRaises(ValueError):construct(rows,[7],collations=maps,unique=True)
+
+    def test_mixed_directions_follow_independent_sql_sort(self):
+        words = (None, "", "a", "A", "aa", "aC", "C", "CC")
+        stamps = (None, "2022-04-12T11:04:02.000001", "2022-04-12T11:04:02.000002")
+        rows = [(20+i//60, i%60, [None if i%5 == 0 else i%7-3, words[i%8],
+                                  stamps[(i//3)%3]]) for i in range(500)]
+        domains = (2, 7, 13)
+        maps = {1: {"a": 1, "A": 1, "C": 255}}
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE sample(pn,slot,n,word,stamp)")
+            db.executemany("INSERT INTO sample VALUES (?,?,?,?,?)",
+                           ((pn, slot, *values) for pn, slot, values in rows))
+            for mask in range(8):
+                desc = tuple(bool(mask & (1<<j)) for j in range(3))
+                with self.subTest(desc=desc):
+                    tree = construct(reversed(rows), domains, collations=maps, descending=desc,
+                                     capacity=150, compress_duplicates=False)
+                    self.assertGreater(tree.depth, 2)
+                    self.assertEqual(audit(tree, rows, domains, collations=maps,
+                                           descending=desc)["row_count"], len(rows))
+                    order = ", ".join(field + (" DESC" if d else " ASC")
+                                      for field, d in zip(("n", "word COLLATE NOCASE", "stamp"), desc))
+                    expected = db.execute(f"SELECT pn,slot FROM sample ORDER BY {order},pn,slot")
+                    self.assertEqual(explicit_order(tree), expected.fetchall())
+                    with self.assertRaises(ValueError):
+                        audit(tree, rows, domains, collations=maps,
+                              descending=(not desc[0], *desc[1:]))
+
+    def test_descending_null_and_limits_by_domain(self):
+        for dom, low, high in ((1, -32768, 32767), (2, -(2**31), 2**31-1),
+                               (19, 0, 255), (20, -(2**63), 2**63-1),
+                               (21, 0, 2**32-1), (22, 0, 65535), (23, 0, 2**64-1),
+                               (24, 0, 1), (6, "1600-02-29", "2024-02-29"),
+                               (13, "2024-02-29", "2024-02-29T00:00:00.000001"),
+                               (14, "2024-02-29", "2024-02-29T00:00:00.000001")):
+            rows = [(7, i, [v]) for i, v in enumerate((low, None, high))]
+            with self.subTest(dom=dom):
+                t = construct(rows, (dom,), descending=(True,))
+                self.assertEqual(explicit_order(t), [(7, 2), (7, 0), (7, 1)])
+                self.assertEqual(audit(t, rows, (dom,), descending=(True,))["key_value_count"], 3)
+                self.assertEqual(construct(rows, (dom,)), construct(rows, (dom,), descending=(False,)))
+
+    def test_descending_runs_use_ascending_row_ids(self):
+        rows = [(7, i, [2, -7]) for i in range(100)]
+        opts = dict(descending=(False, True))
+        tree = construct(rows, (2, 2), **opts)
+        self.assertEqual(audit(tree, rows, (2, 2), **opts)["key_value_count"], 1)
+        es = ix.parse_page(tree.pages[tree.root], tree.root, internal=False)
+        self.assertEqual([e.flag for e in es], [ix.OPEN, ix.CLOSE, ix.FENCE])
+        self.assertEqual(es[0].key, bytes.fromhex("60 80000002 9f 80000006 60 00000007 0000"))
+        self.assertEqual(codec.key_ref(es[1].key), (7, 99))
+        with self.assertRaises(ValueError):
+            construct(rows, (2, 2), unique=True, **opts)
+
+    def test_bad_direction_spec_fails_even_without_input_rows(self):
+        tree = construct([], (1, 2))
+        for desc in (False, None, "AD", (True,), (False, 0), (True, True, True)):
+            with self.subTest(desc=desc):
+                with self.assertRaises(ValueError):
+                    construct([], (1, 2), descending=desc)
+                with self.assertRaises(ValueError):
+                    audit(tree, [], (1, 2), descending=desc)
 
     def test_unsupported_and_out_of_range(self):
         for d in (3,4,5,7,11,31,999,True):
