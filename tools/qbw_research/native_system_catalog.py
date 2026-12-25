@@ -107,9 +107,14 @@ def native_index_headers(data):
             head=sec[pos:]+sec[:pos]
             if head[:4]==key and head[16]==5:
                 owner,index=int.from_bytes(head[24:28],"little"),int.from_bytes(head[28:32],"little")
-                if owner:candidates.append((owner,index))
+                if owner:candidates.append((owner,index,head[36:40]))
             pos=ring.find(key,pos+1)
-        if len(candidates)==1:out[pn]=candidates[0]
+        if len(candidates)>1:
+            # A key can repeat both the page number and marker by chance.
+            # Break ties only with the observed four-byte header pair.
+            # Keep unique anchors valid for layouts with other thresholds.
+            candidates=[c for c in candidates if c[2]==b"\xcc\x0e\xcc\x0f"]
+        if len(candidates)==1:out[pn]=candidates[0][:2]
     return out
 
 def exact_walk(row,cols):
