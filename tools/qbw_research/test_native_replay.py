@@ -1,6 +1,6 @@
 import datetime,struct,unittest
 from decimal import Decimal
-from native_replay import capture,encode_row,numeric_bytes,inverse_sector7,apply_fill,text_bytes,ReplayError
+from native_replay import capture,encode_row,numeric_bytes,inverse_sector7,apply_fill,text_bytes,ReplayError,reencode_head,reencode_page,rotate_right
 import rowpage11 as rp
 import fill11
 
@@ -34,6 +34,28 @@ class ReplayTests(unittest.TestCase):
             plain=raw[3584:4080]
             lp=raw[:3584]+rp._place7(plain,raw,r7)+raw[4080:]
             self.assertEqual(inverse_sector7(lp,r7),plain)
+    def test_unknown_head_rotations_are_proved_against_source(self):
+        from native_row_writer import encode_row_page,encode_row
+        raw=encode_row_page(9,243,[encode_row({"name":"record"},[col("name",7,20)])])
+        rotations=[123,121,375,119,111,109,107]
+        head=b"".join(rotate_right(raw[i*512:(i+1)*512],r) for i,r in enumerate(rotations))
+        source=head+raw[3584:]
+        self.assertEqual(reencode_head(raw,source,9),head)
+        changed=bytearray(raw);changed[1800]=99
+        with self.assertRaises(ReplayError):reencode_head(bytes(changed),source,9)
+    def test_sector7_replay_uses_evidenced_parity_orientation(self):
+        from native_row_writer import encode_row_page,encode_row
+        raw=encode_row_page(9,243,[encode_row({"name":"record"},[col("name",7,20)])])
+        rotations=[140,138,394,136,136,134,134]
+        head=b"".join(rotate_right(raw[i*512:(i+1)*512],r) for i,r in enumerate(rotations))
+        # Other phase and offset than the former fixed 41/297 rule.
+        r7=(140-2*((7+1)//2)+256)%512
+        crow=bytes((i%17 for i in range(496)))
+        plain=inverse_sector7(raw,r7)
+        source=head+bytes((x+97*y)&255 for x,y in zip(plain,crow,strict=True))+raw[4080:]
+        self.assertEqual(reencode_page(raw,source,9,{r7:crow}),source)
+    def test_fill_rejects_missing_step(self):
+        with self.assertRaises(ReplayError):apply_fill(bytes(8192),13,{})
     def test_fill_inverse(self):
         data=bytes(i%251 for i in range(3*4096));steps={i:i*3 for i in range(1,7)}
         self.assertEqual(fill11.decode(apply_fill(data,13,steps),13,steps),data)
