@@ -261,6 +261,13 @@ def run_lab(lab, bridge=None, benchmark=False, legacy=None):
                     old,
                 )
                 run(
+                    size + "-legacy-accounting",
+                    lab,
+                    ROOT / "benchmark_accounting.py",
+                    old_db,
+                    size,
+                )
+                run(
                     size + "-legacy-trees", lab, ROOT / "verify_company_indexes.py", old
                 )
             seconds = run(
@@ -284,6 +291,13 @@ def run_lab(lab, bridge=None, benchmark=False, legacy=None):
                 "--research-fixture",
             )
             run(size + "-verify", lab, ROOT / "verify_discovery.py", source, out)
+            run(
+                size + "-writer-accounting",
+                lab,
+                ROOT / "benchmark_accounting.py",
+                out,
+                size,
+            )
             summary = json.loads((lab / (size + "-writer.log")).read_text())
             comparison = json.loads((lab / (size + "-verify.log")).read_text())
             check_result(size, summary, comparison, candidate)
@@ -318,6 +332,13 @@ def run_lab(lab, bridge=None, benchmark=False, legacy=None):
                 "--research-fixture",
             )
             run(size + "-recheck", lab, ROOT / "verify_discovery.py", source, again)
+            run(
+                size + "-rebuilt-accounting",
+                lab,
+                ROOT / "benchmark_accounting.py",
+                again,
+                size,
+            )
             rebuilt_summary = json.loads((lab / (size + "-rebuild.log")).read_text())
             check_result(
                 size,

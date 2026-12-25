@@ -81,3 +81,57 @@ class Preparation(unittest.TestCase):
                 comparison["allocation_report"]["complete_catalog_map_pairs"] -= 1
                 with self.assertRaises(LabError):
                     checker("small", summary, comparison, candidate)
+
+
+class Coverage(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        from collections import namedtuple
+
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE abmc_account_internal(account_id,ending_balance_amt);
+            CREATE TABLE abmc_customer_internal(customer_id,end_balance_amt);
+            CREATE TABLE abmc_vendor_internal(vendor_id,end_balance_amt);
+            CREATE TABLE abmc_invoice_header(transaction_id,is_paid_bool);
+            CREATE TABLE abmc_bill_header(transaction_id,is_paid_bool);
+            INSERT INTO abmc_account_internal VALUES(1,'-1.20');
+            INSERT INTO abmc_customer_internal VALUES(8,'-1.20'),(9,'0.00');
+            INSERT INTO abmc_vendor_internal VALUES(10,'0.00');
+            INSERT INTO abmc_invoice_header VALUES(77,0);
+            INSERT INTO abmc_bill_header VALUES(78,1);
+        """)
+        Item = namedtuple("Item", "side transaction_id party_id open")
+        self.items = [Item("AR", 77, 8, -120), Item("AP", 78, 10, 0)]
+
+    def test_missing_or_duplicated_ledger_items(self):
+        from benchmark_accounting import coverage
+
+        self.assertEqual(coverage(self.db, self.items)["customer_open_balances"], 2)
+        for items in (
+            self.items[:1],
+            self.items * 2,
+            [self.items[0]._replace(party_id=11), self.items[1]],
+        ):
+            with self.assertRaises(ValueError):
+                coverage(self.db, items)
+
+    def test_omitted_header_paid_state_and_balance(self):
+        from benchmark_accounting import coverage
+
+        for sql in (
+            "INSERT INTO abmc_invoice_header VALUES(79,1)",
+            "INSERT INTO abmc_bill_header VALUES(78,1)",
+            "UPDATE abmc_invoice_header SET is_paid_bool=1",
+            "UPDATE abmc_invoice_header SET is_paid_bool=NULL",
+            "UPDATE abmc_customer_internal SET end_balance_amt='-1.201'",
+            "UPDATE abmc_customer_internal SET end_balance_amt='0'",
+            "INSERT INTO abmc_vendor_internal VALUES(10,'0')",
+        ):
+            self.db.execute("SAVEPOINT t")
+            self.db.execute(sql)
+            with self.subTest(sql=sql), self.assertRaises(ValueError):
+                coverage(self.db, self.items)
+            self.db.execute("ROLLBACK TO t")
+            self.db.execute("RELEASE t")
