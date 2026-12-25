@@ -1,8 +1,8 @@
 import struct,unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-from native_system_catalog import discover_schemas,native_index_headers,audit_maps,CORE
-from native_bitmap import Bitmap
+from native_system_catalog import discover_schemas,native_index_headers,audit_maps,discover_index_bitmap_fields,read_bitmap,CORE
+from native_bitmap import Bitmap,encode_bitmap
 
 def cols(names):return [dict(name=n,domain=21,width=4,nullable=False) for n in names]
 
@@ -46,6 +46,29 @@ class SystemCatalogTests(unittest.TestCase):
             return raw
         self.assertEqual(native_index_headers(bytes(4096)+page(1,1)+page(2,3)),{1:(10,3),2:(10,3)})
         self.assertEqual(native_index_headers(bytes(4096)+page(1,5)),{})
+    def test_actual_relocated_catalog_precedes_legacy_view(self):
+        actual=cols(CORE[3])
+        actual=[dict(c,column_id=i) for i,c in enumerate(actual,1)]
+        names={813:"ISYSIDX",501:"SYSIDX"}
+        found=discover_schemas(names,{813:actual,501:cols(CORE[3])})
+        self.assertEqual(set(found),{813})
+        self.assertEqual(found[813][0],"ISYSIDX")
+    def test_short_map_cp1252_nonlatin1_codepoint(self):
+        import schema11
+        raw=encode_bitmap(Bitmap(32,frozenset({7})))
+        self.assertIn("€",schema11.decode_text(raw))
+        self.assertEqual(read_bitmap({},schema11.decode_text(raw)).pages,{7})
+    def test_index_bitmap_roles_are_derived_not_field_names(self):
+        def bitmap(*pn):return encode_bitmap(Bitmap(128,frozenset(pn)))
+        rec={"table_id":81,"phys_index_id":2,"root":11,
+             "relocated_a":bitmap(99),"relocated_b":bitmap(11,12),
+             "relocated_c":bitmap(23)}
+        fields=[dict(name=n,domain=31,width=32767) for n in ("relocated_a","relocated_b","relocated_c")]
+        expected={(81,2):{11,12,23}}
+        self.assertEqual(discover_index_bitmap_fields([rec],fields,{},expected),
+                         ("relocated_b","relocated_c"))
+        rec["relocated_a"]=bitmap(23)  # equally evidenced pair; do not guess
+        self.assertIsNone(discover_index_bitmap_fields([rec],fields,{},expected))
     def test_map_reconciliation_not_just_decode(self):
         refs={"allocation_bitmap":1,"long_value_bitmap":2,"root":8}
         with patch("native_system_catalog.read_bitmap",side_effect=[Bitmap(32,frozenset({8,9})),Bitmap(0,frozenset())]):
