@@ -1,0 +1,41 @@
+--- a/decoder/export11.py
++++ b/decoder/export11.py
+@@ -250,7 +250,8 @@
+         db.commit()
+         db.close()
+         db=None
+-        os.replace(staged,out)
++        # Atomically refuse a competing writer or an existing snapshot.
++        os.link(staged,out)
+     finally:
+         if db is not None:
+             db.close()
+--- a/tests/test_discovery_variants.py
++++ b/tests/test_discovery_variants.py
+@@ -273,6 +273,26 @@
+             with self.assertRaises(ValueError):
+                 rp.load_c7(path)
+
++    def test_competing_output_is_never_replaced(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path=Path(directory)/"new.sqlite"
++            original=sqlite3.connect
++
++            def concurrent(*args,**kwargs):
++                path.write_bytes(b"competing writer")
++                return original(*args,**kwargs)
++
++            with patch.object(export11,"iter_pages",return_value=[]), \
++                    patch.object(export11,"load_names",return_value={}), \
++                    patch.object(export11,"load_schema",return_value={}), \
++                    patch.object(export11,"forwarding",return_value=(set(),set(),{})), \
++                    patch.object(export11.catalog11,"catalog_pages",return_value=[]), \
++                    patch.object(export11.sqlite3,"connect",side_effect=concurrent):
++                with self.assertRaises(FileExistsError):
++                    export11.export(b"",{},path)
++            self.assertEqual(path.read_bytes(),b"competing writer")
++            self.assertEqual(set(Path(directory).iterdir()),{path})
++
+     def test_atomic_output_preserves_existing_on_sql_creation_failure(self):
+         with tempfile.TemporaryDirectory() as directory:
+             path=Path(directory)/"old.sqlite"
