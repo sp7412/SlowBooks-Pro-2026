@@ -107,3 +107,26 @@ Both snapshots used 8 self-describing system catalogs and 29 opt-in data indexes
 **551 local tests passed** with the patched packages available. This includes 351 generator tests, 40 decoder tests, 158 combined research tests and 2 external bridge tests. The research tests include simulated Desktop SDK responses. A separate run without the external source packages produced missing-module errors. The repository contains patches for those packages. There is no claim of a self-contained checkout, full SlowBooks regression or live Desktop verification.
 
 **Open compatibility work** includes engine root linkage, checkpoint and log state, page integrity fields, additional catalogs and privileges, collation, remaining index flags and native interpretation of marker 21. Live engine checks, QuickBooks Desktop open, Verify Data, controlled edit, save, reopen and independent report reconciliation remain outstanding. See [QUICKBOOKS_VALIDATION.md](QUICKBOOKS_VALIDATION.md). The genuine company was not restored or used for these tests. Production ledger posting, UI export and QBB remain outside this research implementation. Keep the fork PR in draft.
+
+## Independent image rebuilds and relational indexes
+
+The new writer builds nine system catalogs, including ISYSFKEY. It discovers SQLite primary and unique constraints, compatible foreign keys and mixed ASC/DESC indexes. The file-only verifier walks the physical trees and checks non-null foreign references against parent key values. The rebuild command recovers the logical schema from a supported generated image, creates a fresh layout and independently checks the reopened data before publication. It also accepted an earlier eight-catalog synthetic example.
+
+| Synthetic company | Data tables | Rows matched | Cells matched | Pages | Physical trees | Index pages |
+|---|---:|---:|---:|---:|---:|---:|
+| Small | 30 | 11,245 | 121,536 | 250 | 38 | 73 |
+| Large | 30 | 298,190 | 3,253,212 | 4,284 | 38 | 855 |
+
+The two original snapshots were unchanged. Fresh exports used seed 1 and the rebuilds used seed 173 and a different creation time. The standalone reader recovered both generations without a supplied calibration file. File hashes changed. All rows, including multiplicities, matched the source SQLite snapshots and accounting checks passed. The large file contained 299,035 index entries across two regional maps. Both runs accounted for all 39 table map pairs. The synthetic benchmarks use 29 derived data indexes. They have no source-declared foreign keys.
+
+The separate invoice and bill benchmark projected IDs and dates from four tables into a temporary source with two declared relationships and two mixed-direction keys. It verified 108,440 records, all 81,535 non-null child references and 17 trees on 683 index pages after deleting the projection. Tests include a deliberately orphaned relationship with otherwise coherent index pages.
+
+**593 local tests passed with zero skips** across the generator (351), decoder (40), combined research tools (200) and external bridge (2). The new runner requires the separately patched source packages. It refuses missing prerequisites, skipped tests, test failures and empty suites. No full SlowBooks application regression was run.
+
+**Engine status remains open.** A disposable local test returned `windows_odbc_required` on Linux. SQL Anywhere ODBC and QuickBooks SDK unit tests simulate vendor responses. Native recovery and log state, page integrity fields, bootstrap linkage, complete system catalogs, native collation, descending-key encoding and other undocumented fields remain unresolved. There is no verified QuickBooks Desktop Open, Verify Data, edit, save or reopen result. No genuine company file was accessed. Production posting and UI export remain disabled. Keep the fork PR in draft.
+
+### Local measurements
+
+One instrumented large write took 103.65 seconds including internal readback and comparison, with 218,084 KiB peak process RSS on this Linux host. The plan took 16.67 seconds including 4.85 seconds constructing indexes. Physical encoding took 8.34 seconds, discovery and decoding 19.98 seconds, the allocation and tree audit 15.32 seconds and the separate SQLite export and comparison 41.79 seconds. The standalone CLI separately reported 40 seconds through export. These are observations under concurrent load. The synthetic four-table link benchmark separately reported 56.55 seconds for the writer and 10.23 seconds for file-only verification.
+
+The large synthetic image digest was `ab941bd9c44959753f64f9b59feecab59d14f15ea2016706b216e1f25d111996` before reconstruction and `0633db17a90a1542c9552241c402d04509444eb20e349df555d1ff278f712111` after. Equivalence is measured by typed values, index metadata and referential checks. A digest alone provides no evidence of engine acceptance.

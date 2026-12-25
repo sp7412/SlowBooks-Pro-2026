@@ -6,6 +6,8 @@ Optional synthetic round-trip requires a separately obtained, trusted qbsynth in
 
 ## Fresh company writer
 
+Use `native_company_writer.py` to build, `verify_company_indexes.py` to audit an existing generated file and `rebuild_company.py` to reconstruct a new one from its logical contents. `run_qbw_tests.py` runs the four local test suites. See [SA11_VALIDATION.md](SA11_VALIDATION.md) for the separate SQL Anywhere 11 lab check. No vendor engine acceptance has been demonstrated.
+
 Start with [NATIVE_COMPANY_WRITER.md](NATIVE_COMPANY_WRITER.md) for the current indexed research image builder, both dependency patch sequences, tests and limitations. See [NATIVE_WRITER_STATUS.md](NATIVE_WRITER_STATUS.md) for the latest results and [QUICKBOOKS_VALIDATION.md](QUICKBOOKS_VALIDATION.md) for the independent Windows lab procedure. Older progress notes below describe earlier revisions.
 
 ## Generator reliability patch

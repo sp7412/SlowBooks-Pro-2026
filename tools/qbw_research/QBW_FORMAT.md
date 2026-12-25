@@ -171,4 +171,8 @@ All three discovered unique free-map models and exact phase/cutoff; table counts
 
 ## Fresh physical company images
 
-The [current writer specification](NATIVE_COMPANY_WRITER.md#physical-layout-and-checks) describes page-zero fields, the eight generated catalogs, self-referential allocation, special maps, primary and secondary trees, long chunks and reader validation. Use [the latest test results](NATIVE_WRITER_STATUS.md#fresh-company-writer-and-physical-index-validation) to distinguish implemented research behavior from unverified engine semantics. The earlier calibration-assisted discovery matrix uses a separate writer.
+The [current writer specification](NATIVE_COMPANY_WRITER.md#physical-layout-and-checks) describes page-zero fields, the nine generated catalogs, self-referential allocation, special maps, primary and secondary trees, long chunks and reader validation. Use [the latest test results](NATIVE_WRITER_STATUS.md#independent-image-rebuilds-and-relational-indexes) to distinguish implemented research behavior from unverified engine semantics. The earlier calibration-assisted discovery matrix uses a separate writer.
+
+### Foreign keys and sort direction
+
+See [ISYSFKEY and its linked key columns](NATIVE_COMPANY_WRITER.md#foreign-keys) and [independent rebuild checks](NATIVE_COMPANY_WRITER.md#independent-verification-and-reconstruction). The SQL Anywhere 11 public [SYSFKEY](https://infocenter.sybase.com/help/topic/com.sybase.help.sqlanywhere.11.0.1/dbreference_en11/views-s-40792805.html) and [SYSIDXCOL](https://infocenter.sybase.com/help/topic/com.sybase.help.sqlanywhere.11.0.1/dbreference_en11/sysixcol345.html) views describe logical fields. The generated descending component convention is tested against SQLite sort order. Vendor byte equivalence remains unverified.
