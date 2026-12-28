@@ -1,0 +1,322 @@
+--- a/decoder/schema11.py
++++ b/decoder/schema11.py
+@@ -139,10 +139,12 @@
+     return (-val if ctrl & 0x80 else val), o + 2 + k
+ 
+ 
+-def read_text(r, o, width):
++def read_text(r, o, width, *, extended_255=False):
+     b = r[o]
+-    if width > 255 and b == 0xFF:
++    if (width > 255 or (extended_255 and width == 255)) and b == 0xFF:
+         n = int.from_bytes(r[o + 1:o + 3], "big")
++        if width == 255 and n > width:
++            raise ValueError("extended text exceeds declared width")
+         return decode_text(r[o + 3:o + 3 + n]), o + 3 + n
+     if width > 255 and b & 0x80:
+         k = b & 0x7F
+@@ -163,7 +165,7 @@
+     return decode_text(r[o + 1:o + 1 + b]), o + 1 + b
+ 
+ 
+-def read_value(r, o, col):
++def read_value(r, o, col, *, extended_255=False):
+     dom = col["domain"]
+     if dom in FIXED:
+         w = FIXED[dom]
+@@ -185,7 +187,7 @@
+     if dom in NUMERIC:
+         return read_numeric(r, o)
+     if dom in TEXT:
+-        return read_text(r, o, col["width"])
++        return read_text(r, o, col["width"], extended_255=extended_255)
+     raise ValueError(f"domain {dom}")
+ 
+ 
+@@ -195,9 +197,18 @@
+     Retries with trailing columns dropped (rows written before columns were
+     appended, issue #22 section 3).
+     """
++    result = _walk(row, cols)
++    if result is None and any(c["domain"] in TEXT and c["width"] == 255 for c in cols):
++        # A width-255 column can use FF + big-endian u16 even for a
++        # shorter value. Prefer the established ordinary interpretation.
++        result = _walk(row, cols, extended_255=True, max_drop=0)
++    return result
++
++
++def _walk(row, cols, *, extended_255=False, max_drop=16):
+     r = strip_extra(row)
+     n = len(r)
+-    for drop in range(0, min(16, len(cols)) + 1):
++    for drop in range(0, min(max_drop, len(cols)) + 1):
+         use = cols[:len(cols) - drop]
+         nullable = [c for c in use if c["nullable"]]
+         nb = (len(nullable) + 7) // 8
+@@ -213,15 +224,16 @@
+                     if not present:
+                         out[c["name"]] = None
+                         continue
+-                out[c["name"]], o = read_value(r, o, c)
++                out[c["name"]], o = read_value(r, o, c, extended_255=extended_255)
+                 if o > n:
+                     raise ValueError("overrun")
+         except (ValueError, IndexError, OverflowError):
+             continue
+         # decoder-fix: rows are at least 9 bytes long (room for a forwarding
+-        # stub), so a shorter row is zero-padded to 9 (RowGenerator, DUMMY,
+-        # ISYSTYPEMAP).
+-        if o < n == 9 and not any(r[o:]):
++        # stub). Zero padding is established; a full-schema 8-byte
++        # payload can also have one nonzero unused byte (ISYSTYPEMAP).
++        # Do not allow arbitrary trailing bytes or relax a dropped schema.
++        if o < n == 9 and (not any(r[o:]) or (drop == 0 and o == 8)):
+             o = n
+         if o == n:
+             for c in cols[len(use):]:
+@@ -230,24 +242,73 @@
+     return None
+ 
+ 
+-def resolve_long(pages, ref, domain):
++def resolve_long(pages, ref, domain, *, recover=None):
+     """Full value for a LongRef: the chunk chain trimmed to ref.total (the
+     in-row prefix repeats the first bytes). Text domains decode as text,
+     binary ones stay bytes. Returns (value, complete)."""
+     data = chunk_bytes(pages, ref)
++    if ref.usize is not None:
++        plain = checked_compressed(data, ref)
++        if plain is None and recover is not None:
++            plain = recover(ref)
++        if plain is None:
++            return (data if data is not None else str(ref)), False
++        return (plain if domain in BINARY else decode_text(plain)), True
+     if data is None or len(data) < ref.total:
+         return str(ref), False
+     data = data[:ref.total]
+-    if ref.usize is not None:
+-        import zlib
+-        try:
+-            plain = zlib.decompress(data[14:])  # adler-32 checked by zlib
+-        except zlib.error:
+-            return data, True  # keep the compressed bytes as a BLOB
+-        if len(plain) != ref.usize:
+-            return data, True
+-        return (plain if domain in BINARY else decode_text(plain)), True
+     return (data if domain in BINARY else decode_text(data)), True
++
++
++def checked_compressed(data, ref):
++    """Require one complete bounded zlib stream and the exact descriptor size."""
++    import zlib
++    if data is None or len(data) < ref.total or not 0 <= ref.usize <= 64 * 1024 * 1024:
++        return None
++    try:
++        stream = zlib.decompressobj()
++        plain = stream.decompress(data[14:ref.total], ref.usize + 1)
++        if (not stream.eof or stream.unused_data or stream.unconsumed_tail
++                or len(plain) != ref.usize):
++            return None
++        return plain
++    except zlib.error:
++        return None
++
++
++def recover_single_compressed(data, pages, c7, ref):
++    """Recover only a checksum-confirmed single chunk without changing other rows.
++
++    All plausible sector-7 candidates must agree on the recovered payload.
++    No speculative correction of a general row or a multi-page chain.
++    """
++    import rowpage11 as rp
++    from page11 import Page
++    p = pages.get(ref.page)
++    if p is None or not 0 <= ref.slot < len(p.slots) or not p.slots[ref.slot]:
++        return None
++    raw = data[ref.page * 4096:(ref.page + 1) * 4096]
++    r0 = rp.find_r0(raw[:512], ref.page)
++    if r0 is None:
++        return None
++    r7 = rp.sector7_rotation(r0, 0 if ref.page & 1 else 1)
++    rotations = [r7] + ([297 if r7 == 41 else 41] if r7 in (41, 297) else [])
++    values = set()
++    for rr in rotations:
++        if rr not in c7 or (rp.N7 - rr) % 512 > rp.N7 - 16:
++            continue
++        for _, sector in rp._sector7_candidates(raw, rr, c7[rr]):
++            alternative = Page(ref.page, p.raw[:3584] + sector + p.raw[4080:], True)
++            chunk = next((row for i, row, trusted in alternative.rows()
++                          if i == ref.slot and trusted), None)
++            if chunk is None or len(chunk) != ref.total + 3 or chunk[2] & 4:
++                continue
++            plain = checked_compressed(chunk[3:], ref)
++            if plain is not None:
++                values.add(plain)
++                if len(values) > 1:
++                    return None
++    return next(iter(values)) if values else None
+ 
+ 
+ def chunk_slots(pages, ref, limit=10000):
+@@ -256,13 +317,19 @@
+     exported as table rows)."""
+     out = []
+     page, slot = ref.page, ref.slot
++    seen = set()
+     for _ in range(limit):
+         p = pages.get(page)
+-        if p is None or slot >= len(p.slots) or not p.slots[slot]:
+-            return out
+-        out.append((page, slot))
++        if (page, slot) in seen or p is None or not 0 <= slot < len(p.slots) or not p.slots[slot]:
++            return out
++        seen.add((page, slot))
+         a = 28 + p.slots[slot]
+         n = int.from_bytes(p.buf[a:a + 2], "little")
++        if a < 28 + 2 * len(p.slots) or n < 3 or a + n > p.safe_end:
++            return out
++        if p.buf[a + 2] & 4 and n < 7:
++            return out
++        out.append((page, slot))
+         if not p.buf[a + 2] & 4:
+             return out
+         page, slot = int.from_bytes(p.buf[a + 3:a + 7], "little"), 0
+@@ -278,13 +345,19 @@
+     """
+     out = bytearray()
+     page, slot = ref.page, ref.slot
++    seen = set()
+     for _ in range(limit):
+         p = pages.get(page)
+-        if p is None or slot >= len(p.slots) or not p.slots[slot]:
++        if (page, slot) in seen or p is None or not 0 <= slot < len(p.slots) or not p.slots[slot]:
+             return None
++        seen.add((page, slot))
+         a = 28 + p.slots[slot]
+         n = int.from_bytes(p.buf[a:a + 2], "little")
++        if a < 28 + 2 * len(p.slots) or n < 3 or a + n > p.safe_end:
++            return None
+         flags = p.buf[a + 2]
++        if flags & 4 and n < 7:
++            return None
+         body = p.buf[a + 3:a + n]
+         if flags & 4:
+             page, slot = int.from_bytes(body[:4], "little"), 0
+--- a/decoder/export11.py
++++ b/decoder/export11.py
+@@ -21,7 +21,7 @@
+ from catalog11 import catalog  # noqa: E402
+ from page11 import iter_pages  # noqa: E402
+ from rowpage11 import load_c7  # noqa: E402
+-from schema11 import LongRef, TEXT, chunk_slots, load_names, load_schema, resolve_long, walk  # noqa: E402
++from schema11 import LongRef, TEXT, chunk_slots, load_names, load_schema, resolve_long, recover_single_compressed, walk  # noqa: E402
+ import catalog11  # noqa: E402
+ 
+ 
+@@ -115,7 +115,8 @@
+                     continue
+                 for name, v in rec.items():
+                     if isinstance(v, LongRef):
+-                        rec[name], complete = resolve_long(pages, v, domains[name])
++                        rec[name], complete = resolve_long(pages, v, domains[name],
++                                                           recover=lambda ref: recover_single_compressed(data, pages, c7, ref))
+                         if not complete:
+                             partial[tid] = partial.get(tid, 0) + 1
+                 row_counts[tid] = row_counts.get(tid, 0) + 1
+--- a/tests/test_decoder_performance.py
++++ b/tests/test_decoder_performance.py
+@@ -160,7 +160,7 @@
+             buf=bytearray(4096)
+             buf[offset:offset+len(row)]=row
+             return SimpleNamespace(pn=pn, owner=owner, kind=kind, slots=[offset-28],
+-                                   buf=bytes(buf), rows=lambda:iter([(0,row,trusted)]))
++                                   buf=bytes(buf), safe_end=4092, rows=lambda:iter([(0,row,trusted)]))
+ 
+         ref=make_row(b"\x80"+struct.pack("<BIIHH",0,5,2,0,0))
+         # The chunk itself also looks like a valid inline text row. It must
+--- /dev/null
++++ b/tests/test_decoder_integrity.py
+@@ -0,0 +1,83 @@
++"""Data-free regression tests for independently checked native recovery."""
++import struct, sys, unittest, zlib
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"decoder"))
++import schema11 as s
++import page11
++import rowpage11
++
++def row(payload,flags=0):
++    return struct.pack("<HB",len(payload)+3,flags)+payload
++
++def col(name,domain,width,nullable=False):
++    return dict(name=name,domain=domain,width=width,nullable=nullable)
++
++def longref(data,plain):
++    return s.LongRef(b"",len(data),1,0,0,len(plain))
++
++def make_chunk(data,flags=0,pn=1):
++    record=row(data,flags)
++    buf=bytearray(4096)
++    a=4092-len(record)
++    buf[:4]=pn.to_bytes(4,"little")
++    buf[16:18]=b"\x04\x11"
++    buf[22:24]=b"\x01\x00"
++    buf[24:28]=(3).to_bytes(4,"little")
++    buf[28:30]=(a-28).to_bytes(2,"little")
++    buf[a:4092]=record
++    buf[18:20]=buf[4080:4082]
++    buf[6:16]=buf[4082:4092]
++    return page11.Page(pn,bytes(buf),True)
++
++class IntegrityTests(unittest.TestCase):
++    def test_minimum_9_padding_only(self):
++        cols=[col("a",1,2),col("b",1,2),col("c",1,2,True),col("d",8,1,True)]
++        record=row(b"\x00"+struct.pack("<hh",2,3)+b"\xab")
++        self.assertEqual(s.walk(record,cols),{"a":2,"b":3,"c":None,"d":None})
++        self.assertIsNone(s.walk(row(b"\x00"+struct.pack("<hh",2,3)+b"\xab\xcd"),cols))
++    def test_width_255_extended(self):
++        cols=[col("a",9,255),col("b",2,4)]
++        for n in (160,255):
++            record=row(b"\xff"+n.to_bytes(2,"big")+b"x"*n+struct.pack("<i",123))
++            self.assertEqual(s.walk(record,cols),{"a":"x"*n,"b":123})
++        record=row(b"\xff"+b"x"*255+struct.pack("<i",123))
++        self.assertEqual(s.walk(record,cols),{"a":"x"*255,"b":123})
++    def test_extended_rejects_out_of_width(self):
++        cols=[col("a",9,255),col("b",2,4)]
++        record=row(b"\xff\x01\x00"+b"x"*256+struct.pack("<i",123))
++        self.assertIsNone(s.walk(record,cols))
++    def test_valid_compressed_requires_checksum(self):
++        plain=b"example"*50
++        data=b"\x00"*14+zlib.compress(plain)
++        ref=longref(data,plain)
++        self.assertEqual(s.resolve_long({1:make_chunk(data)},ref,7),(plain.decode(),True))
++        corrupt=data[:-1]+bytes([data[-1]^1])
++        self.assertFalse(s.resolve_long({1:make_chunk(corrupt)},ref,7)[1])
++        self.assertIsNone(s.checked_compressed(data,ref._replace(usize=1)))
++        self.assertIsNone(s.checked_compressed(data+b"junk",ref._replace(total=len(data)+4)))
++    def test_checked_recovery_only_unique(self):
++        plain=b"verified synthetic content"
++        data=b"\x00"*14+zlib.compress(plain)
++        ref=longref(data,plain)
++        correct=make_chunk(data)
++        bad=make_chunk(b"x"*len(data),flags=4)
++        raw=bytes(8192)
++        with patch.object(rowpage11,"find_r0",return_value=100),patch.object(rowpage11,"sector7_rotation",return_value=100),patch.object(rowpage11,"_sector7_candidates",return_value=iter([(1,bad.raw[3584:4080]),(3,correct.raw[3584:4080])])):
++            # Stashed data must be identical for the alternatives because only
++            # sector 7 may change. Trailer bytes in this fixture are copied.
++            p=page11.Page(1, bad.raw[:6]+correct.raw[6:20]+bad.raw[20:],True)
++            self.assertEqual(s.recover_single_compressed(raw,{1:p},{100:[0]*496},ref),plain)
++    def test_cycles_and_invalid_chunk_bounds(self):
++        p=make_chunk(struct.pack("<I",1)+b"hello",flags=4)
++        ref=s.LongRef(b"",5,1,0,0)
++        self.assertIsNone(s.chunk_bytes({1:p},ref))
++        self.assertEqual(s.chunk_slots({1:p},ref),[(1,0)])
++        p.safe_end=3584
++        self.assertIsNone(s.chunk_bytes({1:p},ref))
++        self.assertEqual(s.chunk_slots({1:p},ref),[])
++        self.assertIsNone(s.chunk_bytes({1:p},ref._replace(slot=-1)))
++
++if __name__=="__main__":unittest.main()

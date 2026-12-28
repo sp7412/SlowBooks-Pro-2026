@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db, use_company
 from app.models.auth import LoginAttempt
+from app.models.users import ROLE_ADMIN
 from app.services import served_companies
 from app.services.auth import (
     IDLE_EXPIRED_MESSAGE,
@@ -635,6 +636,14 @@ def _auth_status(request: Request, db: Session) -> dict:
             "role": request.session.get("role") or "admin",
             "must_change_password": bool(request.session.get("must_change_password")),
         }
+        # This only shows a local inspector. No upload, apply or export route.
+        if (
+            os.environ.get("SLOWBOOKS_QBW_PREVIEW") == "1"
+            and request.session.get("role") == ROLE_ADMIN
+            and not out.get("accountants_copy")
+            and not out["user"]["must_change_password"]
+        ):
+            out["qbw_preview"] = True
     return out
 
 

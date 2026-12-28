@@ -1,0 +1,2045 @@
+diff --git a/decoder/bitmap11.py b/decoder/bitmap11.py
+new file mode 100644
+index 0000000..67a0365
+--- /dev/null
++++ b/decoder/bitmap11.py
+@@ -0,0 +1,123 @@
++"""Observed SA11 sparse allocation/long-value bitmap codec.
++
++A little-endian u32 bit capacity precedes a sequence of u32 run controls.
++The high 25 bits give the number of repeated words; bit 6 selects
++all-ones (set) instead of zero (clear); the low six bits give the number
++of following literal little-endian u32 words. Bit 0 is
++the least significant bit. A complete stream spans ceil(capacity/32)
++words. This is not a decoder for the database-wide free-page map.
++"""
++from dataclasses import dataclass
++import struct
++
++
++class BitmapError(ValueError):
++    pass
++
++
++@dataclass(frozen=True)
++class Bitmap:
++    capacity: int
++    pages: frozenset[int]
++
++
++MAX_BITS = 64 * 1024 * 1024
++MAX_SET_BITS = 1_000_000
++
++
++def decode_bitmap(raw, *, max_bits=MAX_BITS, max_set_bits=MAX_SET_BITS):
++    if len(raw) < 4 or len(raw) % 4:
++        raise BitmapError("invalid byte length")
++    capacity = int.from_bytes(raw[:4], "little")
++    if capacity > max_bits:
++        raise BitmapError("bitmap capacity exceeds bound")
++    words = (capacity + 31) // 32
++    offset, pos = 4, 0
++    pages = set()
++    while offset < len(raw):
++        if pos >= words:
++            raise BitmapError("trailing run")
++        control = int.from_bytes(raw[offset:offset+4], "little")
++        offset += 4
++        skip, count = control >> 7, control & 63
++        fill = bool(control & 64)
++        if not skip and not count:
++            raise BitmapError("empty run")
++        if pos + skip + count > words or offset + count * 4 > len(raw):
++            raise BitmapError("run exceeds span or input")
++        if fill:
++            start, end = pos*32, (pos+skip)*32
++            if end > capacity or len(pages)+end-start > max_set_bits:
++                raise BitmapError("dense run exceeds capacity or set-bit limit")
++            pages.update(range(start,end))
++        pos += skip
++        for _ in range(count):
++            mask = int.from_bytes(raw[offset:offset+4], "little")
++            offset += 4
++            if len(pages)+mask.bit_count()>max_set_bits:
++                raise BitmapError("set-bit limit")
++            while mask:
++                bit = (mask & -mask).bit_length() - 1
++                pn = pos * 32 + bit
++                if pn >= capacity:
++                    raise BitmapError("bit outside capacity")
++                pages.add(pn)
++                mask &= mask - 1
++            pos += 1
++    if pos != words:
++        raise BitmapError("incomplete bitmap span")
++    return Bitmap(capacity, frozenset(pages))
++
++
++def encode_bitmap(bitmap, *, max_bits=MAX_BITS, max_set_bits=MAX_SET_BITS):
++    """Canonical sparse encoding, for research fixtures, not native file writing."""
++    cap = bitmap.capacity
++    if type(cap) is not int or not 0 <= cap <= max_bits:
++        raise BitmapError("invalid capacity")
++    if len(bitmap.pages)>max_set_bits:
++        raise BitmapError("set-bit limit")
++    masks = {}
++    for pn in bitmap.pages:
++        if type(pn) is not int or not 0 <= pn < cap:
++            raise BitmapError("page outside capacity")
++        word, bit = divmod(pn, 32)
++        masks[word] = masks.get(word, 0) | (1 << bit)
++    keys = sorted(masks)
++    out = bytearray(struct.pack("<I", cap))
++    pos = i = 0
++    while i < len(keys):
++        start = keys[i]
++        j = i + 1
++        while j < len(keys) and j - i < 63 and keys[j] == keys[j-1] + 1:
++            j += 1
++        out.extend(struct.pack("<I", ((start - pos) << 7) | (j-i)))
++        for k in keys[i:j]:
++            out.extend(struct.pack("<I", masks[k]))
++        pos = keys[j-1] + 1
++        i = j
++    words = (cap + 31)//32
++    if pos < words:
++        out.extend(struct.pack("<I", (words-pos)<<7))
++    return bytes(out)
++
++def decode_bitmap_prefix(raw, *, max_bits=MAX_BITS):
++    """Decode one sparse stream followed by unrelated page payload."""
++    if len(raw)<4:
++        raise BitmapError("short capacity")
++    capacity=int.from_bytes(raw[:4],"little")
++    if capacity>max_bits:
++        raise BitmapError("bitmap capacity exceeds bound")
++    words=(capacity+31)//32
++    pos,offset=0,4
++    while pos<words:
++        if offset+4>len(raw):
++            raise BitmapError("truncated prefix")
++        control=int.from_bytes(raw[offset:offset+4],"little")
++        skip,count=control>>7,control&63
++        if not skip and not count or pos+skip+count>words:
++            raise BitmapError("invalid prefix run")
++        offset+=4+4*count
++        if offset>len(raw):
++            raise BitmapError("truncated literals")
++        pos+=skip+count
++    return decode_bitmap(raw[:offset],max_bits=max_bits),offset
+diff --git a/decoder/dbspace11.py b/decoder/dbspace11.py
+index 0cb2a68..c103390 100644
+--- a/decoder/dbspace11.py
++++ b/decoder/dbspace11.py
+@@ -9,10 +9,10 @@ to decide allocation.
+ """
+ import struct
+ from dataclasses import dataclass
+-from rowpage11 import find_r0, sector_rotation
++from rowpage11 import find_r0, sector_rotation, page_phase
+ 
+ PAGE = 4096
+-REGION = 4064
++REGION = PAGE - 32
+ BITMAP_BYTES = REGION // 8
+ MAGIC = 0xDA7ABA5E
+ 
+@@ -26,14 +26,25 @@ class FreeMap:
+     page_count: int
+     map_pages: frozenset
+     free_pages: frozenset
++    stride: int = REGION
++    offset: int = 20
++    base_delta: int = 0
++    lsb_first: bool = True
++    evidence: str = "known-format-model"
++    category_checks: int = 0
++    category_matches: int = 0
++    candidate_layouts: int = 1
+ 
+ 
+ def superblock(data):
+     if len(data) < PAGE or len(data) % PAGE:
+         raise MapError("not a whole number of pages")
+     fmt, magic, major, minor, count = struct.unpack_from("<IIHHI", data, 0x10)
+-    if fmt != 3 or magic != MAGIC or (major, minor) != (201, 12):
+-        raise MapError("unrecognized SA11 superblock")
++    # Magic and container format are invariants. The version word is
++    # evidence, not a whitelist of one observed company's value; require
++    # independently anchored map headers and catalog geometry below.
++    if fmt != 3 or magic != MAGIC:
++        raise MapError("unrecognized SA page-store superblock")
+     if count != len(data) // PAGE:
+         raise MapError("superblock page count does not match file")
+     return count
+@@ -43,10 +54,12 @@ def head_sectors(data, pn, sectors=7):
+     raw = data[pn*PAGE:(pn+1)*PAGE]
+     if len(raw) != PAGE:
+         raise MapError("missing physical page")
+-    r0 = find_r0(raw[:512], pn)
++    sec=raw[:512]; ring=sec+sec[:3]; key=pn.to_bytes(4,"little")
++    candidates=[i for i in range(512) if ring[i:i+4]==key and sec[(i+16)%512] in (2,4,5,11,20,21)]
++    r0=candidates[0] if len(candidates)==1 else find_r0(sec,pn)
+     if r0 is None:
+         raise MapError("ambiguous page anchor")
+-    q = 0 if pn & 1 else 1
++    q = page_phase(pn)
+     parts = []
+     for i in range(sectors):
+         sec = raw[i*512:(i+1)*512]
+@@ -55,30 +68,131 @@ def head_sectors(data, pn, sectors=7):
+     return b"".join(parts)
+ 
+ 
+-def free_map(data):
+-    n = superblock(data)
+-    regions = frozenset(range(1, n, REGION))
+-    if not regions:
++def _map_inventory(data):
++    """Locate map headers, then infer regular region spacing from positions."""
++    n=superblock(data)
++    anchors=[]
++    for pn in range(1,n):
++        if data[pn*PAGE+0xff2]&0xbf!=9:
++            continue
++        h=head_sectors(data,pn,1)
++        if int.from_bytes(h[:4],"little")!=pn or h[16]!=2:
++            raise MapError("invalid type-9 map anchor")
++        anchors.append(pn)
++    if not anchors:
++        raise MapError("no regional map anchors")
++    deltas={b-a for a,b in zip(anchors,anchors[1:])}
++    if len(deltas)>1:
++        raise MapError("inconsistent map region spacing")
++    stride=next(iter(deltas),REGION)
++    # A single-region file cannot expose spacing; use the established
++    # geometry candidate only if all other evidence corroborates it.
++    if not 0<stride<=PAGE or stride%8 or anchors[0]>stride:
++        raise MapError("unsupported regional geometry")
++    if anchors!=list(range(anchors[0],n,stride)):
+         raise MapError("missing regional map")
+-    free = set()
++    return n,frozenset(anchors),stride
++
++
++def _plane(headers,regions,stride,offset,k,delta,lsb):
++    result=set()
++    width=stride//8
+     for pn in regions:
+-        if data[pn*PAGE+0xff2] & 0xbf != 9:
+-            raise MapError("missing type-9 regional map")
+-        h = head_sectors(data, pn, 2)
+-        if int.from_bytes(h[:4], "little") != pn or h[16] != 2:
+-            raise MapError("invalid regional map header")
+-        bits = h[20:20+BITMAP_BYTES]
+-        for i, value in enumerate(bits):
++        h=headers[pn]
++        bits=h[offset+k*width:offset+(k+1)*width]
++        if len(bits)!=width:raise MapError("short region plane")
++        for i,value in enumerate(bits):
+             while value:
+-                bit = (value & -value).bit_length()-1
+-                page = pn+i*8+bit
+-                if page >= n:
+-                    raise MapError("free bit beyond end of file")
+-                if page in regions:
+-                    raise MapError("map page marked free")
+-                free.add(page)
+-                value &= value-1
+-    return FreeMap(n, regions, frozenset(free))
++                bit=(value&-value).bit_length()-1
++                result.add(pn+delta+i*8+(bit if lsb else 7-bit))
++                value&=value-1
++    return frozenset(result)
++
++
++def _validate_free(free,n,regions,claims=(),expected_free=()):
++    if any(p<1 or p>=n for p in free):raise MapError("free bit outside file")
++    if free&regions:raise MapError("map page marked free")
++    if free&set(claims):raise MapError("free page is claimed by live catalog")
++    if not set(expected_free)<=free:raise MapError("independent stale headers not free")
++
++
++def free_map(data):
++    """Established layout model, deriving regional positions from actual anchors.
++
++    For an unknown layout, use discover_allocation() to corroborate offsets,
++    bit order and base from independent header/catalog evidence.
++    """
++    n,regions,stride=_map_inventory(data)
++    headers={pn:head_sectors(data,pn,1+(20+stride//8-1)//512) for pn in regions}
++    free=_plane(headers,regions,stride,20,0,0,True)
++    _validate_free(free,n,regions)
++    return FreeMap(n,regions,free,stride=stride)
++
++
++def discover_allocation(data,pages,*,claims=(),expected_free=()):
++    """Infer a bitmap layout using row-header categories and live ownership.
++
++    Search word-aligned payload offsets after the marker and both bit orders;
++    derive stride from the actual map anchors. The nested free-space category
++    relations are established by the known SA11 layout, but their offset,
++    base and orientation are not forced. A candidate must agree with
++    independent allocation claims, stale evidence and every checked live
++    row's category. Ambiguous free sets are refused, never guessed.
++    """
++    n,regions,stride=_map_inventory(data)
++    headers={pn:head_sectors(data,pn) for pn in regions}
++    claims=set(claims)
++    expected_free=set(expected_free)
++    # The marker is at byte 16; candidate payload offsets are word-aligned.
++    # A 7-plane prefix must fit in sectors 0..6 without a guessed correction.
++    offsets=range(20,3584-7*(stride//8)+1,4)
++    first=min(regions)
++    # A region base either includes or excludes page zero. It can be
++    # different from the map page's own identifier.
++    deltas={0,-first,1-first}
++    rows={pn:p for pn,p in pages.items() if pn not in regions}
++    if not rows and not claims and not expected_free:
++        raise MapError("insufficient independent allocation evidence")
++    # Use deterministic distributed sampling to reject wrong layouts first.
++    ordered=sorted(rows)
++    sample=ordered[::max(1,len(ordered)//256)]
++    winners=[]
++    for offset in offsets:
++        for delta in sorted(deltas):
++            for lsb in (True,False):
++                try:
++                    free=_plane(headers,regions,stride,offset,0,delta,lsb)
++                    _validate_free(free,n,regions,claims,expected_free)
++                    cats=[_plane(headers,regions,stride,offset,k,delta,lsb) for k in range(1,5)]
++                    # Category planes describe live row space; their
++                    # padding and stale page values are not allocation
++                    # invariants. Check nesting only within live extent.
++                    live_categories=[{p for p in c if 0<p<n and p not in free} for c in cats]
++                    if any(live_categories[i]-live_categories[i+1] for i in range(3)):
++                        continue
++                except MapError:
++                    continue
++                def agrees(pn):
++                    if pn in free:return True
++                    p=rows[pn]
++                    return all((pn in c)==((p.kind&15)<k) for k,c in enumerate(cats,1))
++                if not all(agrees(pn) for pn in sample):
++                    continue
++                if not all(agrees(pn) for pn in ordered):
++                    continue
++                checked=len(rows)-len(set(rows)&free)
++                winners.append((free,offset,delta,lsb,checked))
++    if not winners:
++        raise MapError("no regional map layout corroborated by live headers and catalog claims")
++    sets={w[0] for w in winners}
++    if len(sets)!=1:
++        raise MapError("ambiguous regional allocation: competing free-page sets")
++    # Different offsets/orientations may encode identical membership on a
++    # small or empty database. Record ambiguity; membership is identical.
++    free,offset,delta,lsb,checked=min(winners,key=lambda w:(w[1]!=20,w[2]!=0,not w[3],w[1],w[2]))
++    return FreeMap(n,regions,free,stride,offset,delta,lsb,
++                   "cross-checked-header-and-catalog" if claims else "cross-checked-header",
++                   checked,checked,len(winners))
+ 
+ 
+ def regional_planes(data, allocation=None):
+@@ -89,17 +203,9 @@ def regional_planes(data, allocation=None):
+     not used to infer whether a record exists.
+     """
+     allocation = free_map(data) if allocation is None else allocation
+-    planes = [set() for _ in range(7)]
+-    for pn in allocation.map_pages:
+-        h = head_sectors(data, pn)
+-        for k in range(7):
+-            bits = h[20+k*BITMAP_BYTES:20+(k+1)*BITMAP_BYTES]
+-            for i, value in enumerate(bits):
+-                while value:
+-                    bit=(value&-value).bit_length()-1
+-                    planes[k].add(pn+i*8+bit)
+-                    value &= value-1
+-    return tuple(frozenset(p) for p in planes)
++    headers={pn:head_sectors(data,pn) for pn in allocation.map_pages}
++    return tuple(_plane(headers,allocation.map_pages,allocation.stride,allocation.offset,k,
++                        allocation.base_delta,allocation.lsb_first) for k in range(7))
+ 
+ 
+ def last_plane_zero_candidates(data, allocation, c7):
+@@ -115,13 +221,13 @@ def last_plane_zero_candidates(data, allocation, c7):
+         h=head_sectors(data,pn)
+         raw=data[pn*PAGE:(pn+1)*PAGE]
+         r0=find_r0(raw[:512],pn)
+-        r7=rp.sector7_rotation(r0,0 if pn&1 else 1)
++        r7=rp.sector7_rotation(r0,rp.page_phase(pn))
+         if r7 not in c7 or (496-r7)%512>480:
+             continue
+         count=0
+         for _,sector in rp._sector7_candidates(raw,r7,c7[r7]):
+             logical=h+sector+h[18:20]+h[6:16]
+-            if not any(logical[20+7*BITMAP_BYTES:20+8*BITMAP_BYTES]):
++            if not any(logical[allocation.offset+7*(allocation.stride//8):allocation.offset+8*(allocation.stride//8)]):
+                 count+=1
+         unique+=count==1
+     return unique
+diff --git a/decoder/discovery11.py b/decoder/discovery11.py
+new file mode 100644
+index 0000000..bb8d749
+--- /dev/null
++++ b/decoder/discovery11.py
+@@ -0,0 +1,163 @@
++"""Discover file family and corroborate native catalog/allocation evidence.
++
++This is a bounded SA11-family research decoder, not a general SQL Anywhere
++engine. A recognized header is never by itself evidence of compatibility.
++"""
++import dataclasses
++import json
++import re
++import struct
++from collections import defaultdict
++
++import bitmap11
++import dbspace11
++import schema11 as s
++
++PAGE = 4096
++FINGERPRINT = b"Sybase Inc., Copyright (c)20"
++SYNTHETIC_FORMATS = {"qbsynth-qbw", "qbsynth-discovery"}
++
++
++class DiscoveryError(ValueError):
++    pass
++
++
++def synthetic_header(raw):
++    """Parse only explicitly labeled research metadata (not native evidence)."""
++    if len(raw)<PAGE:
++        return None
++    try:
++        info=json.loads(raw[0x400:0x800].split(b"\0")[0])
++    except (ValueError,UnicodeError):
++        return None
++    return info if isinstance(info,dict) and info.get("format") in SYNTHETIC_FORMATS else None
++
++
++def discover_header(raw):
++    if len(raw) < PAGE or len(raw) % PAGE:
++        raise DiscoveryError("file does not consist of complete 4096-byte pages")
++    h = raw[:PAGE]
++    # Both synthetic writers use a dedicated identification block. Never
++    # promote a synthetic fixture based on a native-looking superblock.
++    info=synthetic_header(raw)
++    if info is not None:
++        if type(info.get("version")) is not int or info["version"] != 1:
++            raise DiscoveryError("unsupported synthetic container version")
++        if type(info.get("pages")) is not int or info["pages"] != len(raw)//PAGE:
++            raise DiscoveryError("synthetic declared page count disagrees with file")
++        if info["format"]=="qbsynth-discovery" and "body_sha256" not in info:
++            raise DiscoveryError("discovery fixture is missing its body checksum")
++        if "body_sha256" in info:
++            import hashlib
++            if hashlib.sha256(raw[PAGE:]).hexdigest() != info["body_sha256"]:
++                raise DiscoveryError("synthetic body integrity check failed")
++        return {"family": info["format"], "pages": info["pages"], "page_size": PAGE}
++    if FINGERPRINT not in h:
++        raise DiscoveryError("no recognized SQL Anywhere fingerprint")
++    fmt, magic, a, b, count = struct.unpack_from("<IIHHI", h, 0x10)
++    if magic != dbspace11.MAGIC or fmt != 3:
++        raise DiscoveryError("unsupported SQL Anywhere superblock format")
++    if count != len(raw)//PAGE:
++        raise DiscoveryError("declared page count disagrees with file")
++    # Do not equate arbitrary version words with SA11. The observed engine
++    # fingerprint includes an optional version string; reject known newer
++    # families rather than interpreting them as SA11.
++    versions = re.findall(rb"Sybase Inc\., Copyright \(c\)\d{4}\s+(\d+)\.(\d+)", h)
++    if versions and any(int(v[0]) != 11 for v in versions):
++        raise DiscoveryError("unsupported SQL Anywhere engine version")
++    return {"family": "sa11-candidate", "pages": count, "page_size": PAGE,
++            "format_version": (a,b), "engine_version_confirmed": bool(versions)}
++
++
++@dataclasses.dataclass
++class Evidence:
++    counts: dict
++    claims: set
++    expected_free: set
++    complete_pairs: int
++    typed_tables: int
++
++
++def exact_walk(row, cols):
++    result=s._walk(row,cols,max_drop=0)
++    if result is None:
++        result=s._walk(row,cols,max_drop=0,extended_255=True)
++    return result
++
++
++def bitmap_value(pages, value, count):
++    if isinstance(value,s.LongRef) and value.usize is None:
++        raw=s.chunk_bytes(pages,value)
++        if raw is None or len(raw)<value.total:
++            raise bitmap11.BitmapError("incomplete bitmap chain")
++        raw=raw[:value.total]
++    elif isinstance(value,bytes):
++        raw=value
++    elif isinstance(value,str):
++        # The legacy typed walker represents short binary data as the
++        # reversible CP1252 string; put it back into bytes for this field.
++        raw=bytes(ord(c) if ord(c)<=255 and ord(c) in s.CP1252_UNDEFINED else c.encode("cp1252")[0] for c in value)
++    else:
++        raise bitmap11.BitmapError("unsupported bitmap value")
++    result=bitmap11.decode_bitmap(raw)
++    if any(not 0<p<count for p in result.pages):
++        raise bitmap11.BitmapError("catalog claim outside file")
++    return result.pages
++
++
++def catalog_evidence(pages, owner, names, schemas, page_count):
++    """Get typed rather than scanned counts and independently claimed page sets.
++
++    Only complete allocation/extension pairs are used as negative evidence
++    about stale rows. Partial maps never imply that an unclaimed page is free.
++    """
++    cols=schemas[owner]
++    by_id=defaultdict(list)
++    for p in pages.values():
++        if p.owner!=owner or p.kind>=17:
++            continue
++        for _,row,trusted in p.rows():
++            if not trusted:
++                continue
++            rec=exact_walk(row,cols)
++            if rec is None:
++                continue
++            tid=rec.get("table_id")
++            n=rec.get("count")
++            if tid in names and names[tid]==rec.get("table_name") and type(n) is int and n>=0:
++                by_id[tid].append(rec)
++    counts={}; claims={}; expected_free=set(); complete=0
++    for tid, records in by_id.items():
++        # Recent versions of table rows can legitimately coexist. Require
++        # equal counts/maps at equal recency; never choose by page position.
++        def stamp(r):
++            return (str(r.get("last_modified_at") or ""), r.get("last_modified_tsn") or 0)
++        best=max(map(stamp,records))
++        selected=[r for r in records if stamp(r)==best]
++        if len({r["count"] for r in selected})!=1:
++            raise DiscoveryError("conflicting equally recent table counts")
++        counts[tid]=selected[0]["count"]
++        pairs=set()
++        for rec in selected:
++            a=rec.get("tab_page_list",rec.get("allocation_bitmap"))
++            b=rec.get("ext_page_list",rec.get("long_value_bitmap"))
++            try:
++                x=bitmap_value(pages,a,page_count)
++                y=bitmap_value(pages,b,page_count)
++            except (bitmap11.BitmapError,UnicodeError):
++                continue
++            pairs.add((x,y))
++        if len(pairs)>1:
++            raise DiscoveryError("conflicting equally recent table allocation maps")
++        if not pairs:
++            continue
++        x,y=next(iter(pairs)); complete+=1
++        owned=x|y
++        for pn in owned:
++            if pn in pages and pages[pn].owner!=tid:
++                raise DiscoveryError("catalog map contradicts row-page ownership")
++            if pn in claims and claims[pn]!=tid:
++                raise DiscoveryError("catalog page claimed by multiple owners")
++            claims[pn]=tid
++        expected_free.update(pn for pn,p in pages.items() if p.owner==tid and pn not in owned)
++    return Evidence(counts,set(claims),expected_free,complete,len(by_id))
+diff --git a/decoder/export11.py b/decoder/export11.py
+index 5d92844..c60250f 100644
+--- a/decoder/export11.py
++++ b/decoder/export11.py
+@@ -16,15 +16,18 @@ import decimal
+ import os
+ import sqlite3
+ import sys
++import tempfile
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from catalog11 import catalog  # noqa: E402
+-from dbspace11 import free_map, superblock, MapError  # noqa: E402
++from dbspace11 import discover_allocation, superblock, MapError  # noqa: E402
+ from forward11 import forwarding, live_rows  # noqa: E402
+ from page11 import iter_pages  # noqa: E402
+ from rowpage11 import load_c7  # noqa: E402
+ from schema11 import LongRef, TEXT, chunk_slots, load_names, load_schema, resolve_long, recover_single_compressed, walk  # noqa: E402
+ import catalog11  # noqa: E402
++import discovery11
++from schema11 import discover_catalogs
+ 
+ 
+ def sql_value(v):
+@@ -60,38 +63,69 @@ def main(decoded, c7_path, out):
+     export(open(decoded, "rb").read(), load_c7(c7_path), out)
+ 
+ 
+-def export(data, c7, out):
++def export(data, c7, out, *, fixture=False):
++    """Forensic SQLite export; fixture is out-of-band provenance only.
++
++    A native-shaped superblock cannot identify the creating application.
++    Neither self-consistency nor successful accounting checks establish
++    genuine QuickBooks compatibility.
++    """
+     # Sector-7 recovery is expensive. The export already needs every
+     # logical page for long-value resolution, so reuse those same pages
+     # for both catalog walks rather than decoding the file three times.
+-    pages = {p.pn: p for p in iter_pages(data, c7=c7)}
+-    try:
+-        superblock(data)
+-    except MapError:
+-        allocation = None  # older/unrecognized files retain legacy behavior
++    issues={}
++    pages = {p.pn:p for p in iter_pages(data,c7=c7,report=issues)}
++    allocation=None
++    evidence=None
++    table_owner,column_owner=1,2
++    # A recognizable native-style superblock must never fall back to an
++    # allocation-blind legacy export when its declared size is corrupted.
++    tagged_synthetic=discovery11.synthetic_header(data)
++    native = len(data)>=4096 and data[0x14:0x18]==bytes.fromhex("5eba7ada")
++    if tagged_synthetic and tagged_synthetic["format"]=="qbsynth-discovery" and not native:
++        raise MapError("discovery fixture missing its native-style map superblock")
++    if native:
++        n=superblock(data)
++        table_owner,column_owner,names,schema=discover_catalogs(pages)
++        evidence=discovery11.catalog_evidence(pages,table_owner,names,schema,n)
++        allocation=discover_allocation(data,pages,claims=evidence.claims,
++                                       expected_free=evidence.expected_free)
++        pages={pn:p for pn,p in pages.items() if pn not in allocation.free_pages}
++        # Rebuild catalog identities/counts without any stale catalog rows.
++        table_owner,column_owner,names,schema=discover_catalogs(pages)
++        evidence=discovery11.catalog_evidence(pages,table_owner,names,schema,n)
++        if evidence.claims & allocation.free_pages:
++            raise MapError("live catalog claims a free page")
++        if evidence.expected_free - allocation.free_pages:
++            raise MapError("unexplained catalog allocation discrepancy")
++        for category in ("unanchored_row_type","invalid_directory","unconfirmed_variant_row"):
++            if issues.get(category,set())-allocation.free_pages:
++                raise MapError("unresolved row-page structure: "+category)
++        # Missing actual schema or ownership is not a successful native read.
++        if any(p.owner not in names or not schema.get(p.owner) for p in pages.values()):
++            raise MapError("live row page lacks discovered catalog definition")
+     else:
+-        # A recognized layout with a broken allocation page must fail
+-        # closed rather than silently exporting stale records.
+-        allocation = free_map(data)
+-    if allocation is not None:
+-        for pn in allocation.free_pages:
+-            pages.pop(pn, None)
+-    names = load_names(data, c7, pages=pages.values())
+-    schema = load_schema(data, c7, pages=pages.values())
+-    # decoder-fix: read the SYSTABLE rows from the un-rotated pages (with
+-    # sector 7) instead of the raw fill-decoded bytes, which miss rows that
+-    # straddle a rotation boundary; fall back to the raw scan per table.
+-    counts = {r["table_id"]: r["rows"] for r in catalog(data)}
+-    counts.update({r["table_id"]: r["rows"] for r in catalog11.catalog_pages(pages.values())})
+-    # Keep low-level system/security catalogs out of the accounting export.
+-    # They can contain credentials and engine-internal data. The structural
+-    # audit reports aggregate results separately.
+-    bootstrap_pages = [
+-        p for p in pages.values() if p.owner == 1 and
+-        p.pn * 4096 + 0xFF2 < len(data) and
+-        data[p.pn * 4096 + 0xFF2] & 0xBF == 1
+-    ]
+-    bootstrap_ids = set(load_names(data, c7, pages=bootstrap_pages)) if bootstrap_pages else set()
++        # The historical qbsynth v1 schema intentionally omits self-catalog
++        # descriptions; only this legacy synthetic path uses fixed owners.
++        names=load_names(data,c7,pages=pages.values())
++        schema=load_schema(data,c7,pages=pages.values())
++    if native:
++        # Fallback tag observations are confined to actual live table-catalog
++        # pages. Never interpret arbitrary accounting payload as a catalog.
++        counts={r["table_id"]:r["rows"] for r in catalog11.catalog_pages(
++            p for p in pages.values() if p.owner==table_owner)}
++        counts.update(evidence.counts)
++    else:
++        counts = {r["table_id"]:r["rows"] for r in catalog(data)}
++        counts.update({r["table_id"]:r["rows"] for r in catalog11.catalog_pages(pages.values())})
++    bootstrap_pages=[p for p in pages.values() if p.owner==table_owner and
++                     p.pn*4096+0xff2<len(data) and data[p.pn*4096+0xff2]&0xbf==1]
++    bootstrap_ids=set(load_names(data,c7,pages=bootstrap_pages,owner=table_owner)) if bootstrap_pages else set()
++    if native:
++        # All actual ISYS* engine/security tables stay out of the accounting
++        # export, independent of their numeric identifiers or trailer types.
++        bootstrap_ids={tid for tid,name in names.items() if name.upper().startswith("ISYS")}
++        bootstrap_ids.update((table_owner,column_owner))
+     targets, stubs, forward_report = forwarding(pages)
+     target_pages = {pn for pn, _ in targets}
+     # Group page references (not row dictionaries) in their original order.
+@@ -99,7 +133,7 @@ def export(data, c7, out):
+     # and the current row, rather than hundreds of thousands of Python dicts.
+     by_table = {}
+     for p in pages.values():
+-        if ((p.kind < 0x11 or p.pn in target_pages) and p.owner >= 3
++        if ((p.kind < 0x11 or p.pn in target_pages) and p.owner not in (table_owner,column_owner)
+                 and p.owner not in bootstrap_ids and schema.get(p.owner)
+                 and p.owner in names):
+             by_table.setdefault(p.owner, []).append(p)
+@@ -108,6 +142,21 @@ def export(data, c7, out):
+         for i, row, trusted in live_rows(p, targets, stubs):
+             yield i, walk(row, cols) if trusted else None
+ 
++    if native:
++        # Preserve explicitly empty schemas for all native-shaped inputs,
++        # regardless of provenance; the reader does not consume a fixture
++        # seed, expected layout, or synthetic provenance to decode them.
++        for tid,n in counts.items():
++            if n==0 and tid not in bootstrap_ids and tid in names and schema.get(tid):
++                by_table.setdefault(tid,[])
++    if native:
++        sql_names=[names[tid].casefold() for tid in names if tid not in bootstrap_ids]
++        if len(set(sql_names))!=len(sql_names) or any(n.startswith("sqlite_") or n in
++                ("_export_report","_forwarding_report","_allocation_report") for n in sql_names):
++            raise MapError("catalog contains conflicting or reserved table names")
++        if any(len({c["name"].casefold() for c in schema[tid]})!=len(schema[tid]) for tid in by_table):
++            raise MapError("catalog contains duplicate column names")
++
+     # Long-value descriptors can reference rows anywhere in this file.
+     # Discover all chunk slots before publishing records. Only schemas
+     # with long-capable text/binary columns can produce a LongRef; others
+@@ -149,39 +198,64 @@ def export(data, c7, out):
+     problem = check_output(out)
+     if problem:
+         raise ValueError(problem)
+-    if os.path.exists(out):
+-        os.remove(out)  # a previous SQLite export; check_output allows only that
+-    db = sqlite3.connect(out)
+-    db.execute("CREATE TABLE _export_report (table_name TEXT, table_id INTEGER, "
+-               "exported INTEGER, failed INTEGER, catalog_rows INTEGER, long_incomplete INTEGER)")
+-    for tid in sorted(by_table):
+-        items = iter(values(tid))
+-        first = next(items, None)
+-        if first is None:
+-            continue
+-        name, cols = names[tid], schema[tid]
+-        decl = ", ".join(f'"{c["name"]}"' for c in cols)
+-        db.execute(f'CREATE TABLE "{name}" ({decl})')
+-        marks = ", ".join("?" for _ in cols)
+-        db.executemany(f'INSERT INTO "{name}" VALUES ({marks})',
+-                       itertools.chain((first,), items))
+-    # One report row per table that exported rows, failed rows, or has a
+-    # catalog row count, so a table whose rows all fail still shows up.
+-    # Catalog-only ids must be named in ISYSTAB (the tag scan can misread ids).
+-    report = set(row_counts) | set(failed) | ((set(counts) & set(names)) - bootstrap_ids)
+-    for tid in sorted(report):
+-        db.execute("INSERT INTO _export_report VALUES (?, ?, ?, ?, ?, ?)",
+-                   (names.get(tid), tid, row_counts.get(tid, 0), failed.get(tid, 0),
+-                    counts.get(tid), partial.get(tid, 0)))
+-    db.execute("CREATE TABLE _forwarding_report (metric TEXT PRIMARY KEY, count INTEGER)")
+-    db.executemany("INSERT INTO _forwarding_report VALUES (?, ?)", sorted(forward_report.items()))
+-    db.execute("CREATE TABLE _allocation_report (metric TEXT PRIMARY KEY, count INTEGER)")
+-    db.executemany("INSERT INTO _allocation_report VALUES (?, ?)", (
+-        ("verified_layout", int(allocation is not None)),
+-        ("free_pages", len(allocation.free_pages) if allocation else 0),
+-    ))
+-    db.commit()
+-    db.close()
++    # Do not truncate a previous export until the replacement is complete.
++    # Restrict the staged SQLite snapshot to its creator (company data).
++    fd, staged=tempfile.mkstemp(prefix=".qbw-export-",suffix=".sqlite",dir=os.path.dirname(os.path.abspath(out)))
++    os.close(fd)
++    db=None
++    try:
++        db = sqlite3.connect(staged)
++        db.execute("CREATE TABLE _export_report (table_name TEXT, table_id INTEGER, "
++                   "exported INTEGER, failed INTEGER, catalog_rows INTEGER, long_incomplete INTEGER)")
++        for tid in sorted(by_table):
++            items = iter(values(tid))
++            first = next(items, None)
++            if first is None and not (native and counts.get(tid)==0):
++                continue
++            name, cols = names[tid], schema[tid]
++            decl = ", ".join(f'"{c["name"]}"' for c in cols)
++            db.execute(f'CREATE TABLE "{name}" ({decl})')
++            marks = ", ".join("?" for _ in cols)
++            if first is not None:
++                db.executemany(f'INSERT INTO "{name}" VALUES ({marks})',
++                               itertools.chain((first,), items))
++        # One report row per table that exported rows, failed rows, or has a
++        # catalog row count, so a table whose rows all fail still shows up.
++        # Catalog-only ids must be named in ISYSTAB (the tag scan can misread ids).
++        report = set(row_counts) | set(failed) | ((set(counts) & set(names)) - bootstrap_ids)
++        for tid in sorted(report):
++            db.execute("INSERT INTO _export_report VALUES (?, ?, ?, ?, ?, ?)",
++                       (names.get(tid), tid, row_counts.get(tid, 0), failed.get(tid, 0),
++                        counts.get(tid), partial.get(tid, 0)))
++        db.execute("CREATE TABLE _forwarding_report (metric TEXT PRIMARY KEY, count INTEGER)")
++        db.executemany("INSERT INTO _forwarding_report VALUES (?, ?)", sorted(forward_report.items()))
++        db.execute("CREATE TABLE _allocation_report (metric TEXT PRIMARY KEY, count INTEGER)")
++        db.executemany("INSERT INTO _allocation_report VALUES (?, ?)", (
++            ("verified_layout", int(allocation is not None)),
++            ("free_pages", len(allocation.free_pages) if allocation else 0),
++            ("discovered_catalog_owners", int(evidence is not None)*2),
++            ("typed_catalog_counts", evidence.typed_tables if evidence else 0),
++            ("complete_catalog_map_pairs", evidence.complete_pairs if evidence else 0),
++            ("category_checks", allocation.category_checks if allocation else 0),
++            ("layout_candidates", allocation.candidate_layouts if allocation else 0),
++            ("map_stride",allocation.stride if allocation else 0),
++            ("map_offset",allocation.offset if allocation else 0),
++            ("map_base_delta",allocation.base_delta if allocation else 0),
++            ("map_lsb_first",int(allocation.lsb_first) if allocation else 0),
++            ("synthetic_fixture",int(fixture or tagged_synthetic is not None)),
++            ("native_candidate",int(native and not fixture and tagged_synthetic is None)),
++            ("provenance_unknown",int(not fixture and tagged_synthetic is None)),
++            ("compatibility_verified",0),
++        ))
++        db.commit()
++        db.close()
++        db=None
++        os.replace(staged,out)
++    finally:
++        if db is not None:
++            db.close()
++        if os.path.exists(staged):
++            os.unlink(staged)
+     exported = sum(row_counts.values())
+     print(f"{len(row_counts)} tables, {exported} rows, {sum(failed.values())} rows not decoded, "
+           f"{sum(partial.values())} long values incomplete -> {out}")
+diff --git a/decoder/fill11.py b/decoder/fill11.py
+index 5ef99ca..574fddb 100644
+--- a/decoder/fill11.py
++++ b/decoder/fill11.py
+@@ -21,8 +21,12 @@ def sector(data, pn, si):
+     return data[off:off + (SECTOR if si < 7 else 0xFF0 - 7 * SECTOR)]
+ 
+ 
+-def find_k(data):
+-    """Most common base - pn - si over sectors that are a pure progression."""
++class FillDiscoveryError(ValueError):
++    """The observations do not determine a unique additive-fill model."""
++
++
++def pure_fill_votes(data):
++    """Count possible file bases from complete arithmetic progressions."""
+     votes = collections.Counter()
+     for pn in range(1, len(data) // PAGE):
+         for si in range(8):
+@@ -30,10 +34,109 @@ def find_k(data):
+             step = (s[1] - s[0]) & 255
+             if all((s[i + 1] - s[i]) & 255 == step for i in range(len(s) - 1)):
+                 votes[(s[0] - pn - si) & 255] += 1
+-    return votes.most_common(1)[0][0]
++    return votes
++
++
++def _header_markers(physical_type):
++    return {1:{4,5},3:{5},5:{4},7:{4},9:{2}}.get(physical_type,{4,5,2})
+ 
+ 
+-def find_steps(data, k):
++def anchor_models(s0, pn, physical_type):
++    """Derive candidate (K, step, marker) directly from the raw page anchor.
++
++    Two adjacent known page-number bytes determine a step and base modulo
++    256. Confirm the other two number bytes and an interpretable header.
++    Handles an anchor wrapping across the sector boundary without assuming
++    its position or a file-specific K/T sequence.
++    """
++    if len(s0) != SECTOR or pn <= 0:
++        return set()
++    key = pn.to_bytes(4, "little")
++    results = set()
++    # These markers describe known structure, not values learned from an
++    # individual company. Unknown page types can still have marker 4.
++    allowed=_header_markers(physical_type)
++    for pos in range(SECTOR):
++        # Any consecutive physical locations among the four anchor bytes
++        # suffice. At most one adjacent pair crosses the wrap.
++        j = 1 if pos == SECTOR - 1 else 0
++        a, b = (pos + j) % SECTOR, (pos + j + 1) % SECTOR
++        step = ((s0[b] - key[j + 1]) - (s0[a] - key[j])) & 255
++        base = (s0[a] - key[j] - a * step) & 255
++        def byte(off):
++            i = (pos + off) % SECTOR
++            return (s0[i] - base - i * step) & 255
++        if any(byte(i) != expected for i, expected in enumerate(key)):
++            continue
++        marker = byte(16)
++        if marker not in allowed:
++            continue
++        if marker == 4:
++            count = byte(22) | byte(23) << 8
++            owner = sum(byte(24 + i) << (8 * i) for i in range(4))
++            if not owner or count > (PAGE - 32) // 2:
++                continue
++            if count:
++                first = byte(28) | byte(29) << 8
++                if first and not 2 * count <= first <= PAGE - 35:
++                    continue
++        elif marker == 5:
++            owner = sum(byte(24 + i) << (8 * i) for i in range(4))
++            used = byte(20) | byte(21) << 8
++            if not owner or used > PAGE - 48 - 16:
++                continue
++        results.add(((base - pn) & 255, step, marker))
++    return results
++
++
++def discover_key(data, *, sample_budget=256):
++    """Cross-check pure-fill evidence against independently solved anchors.
++
++    Sample uniformly through the page inventory, not a particular company or
++    fixed page-number list. Never resolve a tied model by dictionary order.
++    The returned key is for local decoding; report counts, not key material.
++    """
++    if len(data) < 2 * PAGE or len(data) % PAGE:
++        raise FillDiscoveryError("invalid file geometry for fill discovery")
++    if type(sample_budget) is not int or sample_budget<1:
++        raise FillDiscoveryError("sample budget must be a positive integer")
++    pure = pure_fill_votes(data)
++    n = len(data) // PAGE
++    stride = max(1, (n - 1 + sample_budget - 1) // sample_budget)
++    anchored = collections.Counter()
++    inspected = 0
++    for pn in range(1, n, stride):
++        typ = data[pn * PAGE + 0xff2] & 0xbf
++        models = anchor_models(sector(data, pn, 0), pn, typ)
++        if models:
++            inspected += 1
++            anchored.update({k for k, _, _ in models})
++    if anchored:
++        ranked = sorted(anchored, key=lambda k: (anchored[k], pure[k]), reverse=True)
++        key = ranked[0]
++        # A unique majority of independently recognized anchors may
++        # disambiguate biased/nonzero constant progressions.
++        if len(ranked) == 1 or (anchored[key], pure[key]) > (anchored[ranked[1]], pure[ranked[1]]):
++            if anchored[key] >= 2 or pure[key]:
++                return key, {"method": "anchor-and-fill" if pure[key] else "anchors",
++                             "anchor_pages": anchored[key], "sampled_anchor_pages": inspected,
++                             "pure_fill_sectors": pure[key]}
++    if pure:
++        top = pure.most_common(2)
++        if len(top) == 1 or top[0][1] > top[1][1]:
++            key = top[0][0]
++            if not anchored or anchored[key] == max(anchored.values()):
++                return key, {"method": "pure-fill", "anchor_pages": anchored[key],
++                             "sampled_anchor_pages": inspected, "pure_fill_sectors": pure[key]}
++    raise FillDiscoveryError("no unique additive-fill key supported by file evidence")
++
++
++def find_k(data):
++    """Backward-compatible API, now with cross-checked key discovery."""
++    return discover_key(data)[0]
++
++
++def find_steps(data, k, *, report=None):
+     """slot -> step, by per-byte voting over odd byte positions."""
+     votes = collections.defaultdict(collections.Counter)
+     for pn in range(1, len(data) // PAGE):
+@@ -42,7 +145,10 @@ def find_steps(data, k):
+             base = (k + pn + si) & 255
+             ctr = votes[(pn + si + 1) // 2]
+             ctr.update(((s[i] - base) * INV[i & 255]) & 255 for i in range(1, len(s), 2))
+-    return {slot: ctr.most_common(1)[0][0] for slot, ctr in votes.items()}
++    if report is not None:
++        report["tied_slots"]={slot for slot,ctr in votes.items()
++                              if len(top:=ctr.most_common(2))==2 and top[0][1]==top[1][1]}
++    return {slot:ctr.most_common(1)[0][0] for slot,ctr in votes.items()}
+ 
+ 
+ def decode(data, k, steps):
+@@ -54,32 +160,59 @@ def decode(data, k, steps):
+             off = pn * PAGE + si * SECTOR
+             n = SECTOR if si < 7 else 0xFF0 - 7 * SECTOR
+             base = (k + pn + si) & 255
+-            step = steps.get((pn + si + 1) // 2, 1)
++            slot=(pn+si+1)//2
++            if slot not in steps:
++                raise FillDiscoveryError("missing additive-fill step slot")
++            step=steps[slot]
+             out[off:off + n] = bytes((out[off + i] - base - i * step) & 255 for i in range(n))
+     return bytes(out)
+ 
+ 
+-def repair_steps(data, k, steps):
+-    """Fix slots whose step hides the page-number anchor of a row page.
++def repair_steps(data, k, steps, *, report=None):
++    """Repair shared step slots from independent page header anchors.
+ 
+-    For a row page (trailer type 5 or 7) exactly one occurrence of the u32
+-    page number in decoded sector 0 must start a valid header (byte 16 =
+-    0x04, slot count <= 1500); see OpenSQLAnywhere#16 section 1.5.
+-    Returns the list of repaired slots.
++    Check the two pages that share a slot together. Do not replace a step
++    unless all available consistent anchor observations support one unique
++    alternative. Include bootstrap/index/map pages, not just types 5/7.
+     """
+     fixed = []
++    evidence = collections.defaultdict(list)
+     for pn in range(1, len(data) // PAGE):
+-        if data[pn * PAGE + 0xFF2] & 0xBF not in (5, 7):
+-            continue
+-        s0 = sector(data, pn, 0)
+-        base = (k + pn) & 255
++        typ = data[pn * PAGE + 0xff2] & 0xbf
+         slot = (pn + 1) // 2
+-        if _anchor(s0, pn, base, steps.get(slot, 1)):
++        s0 = sector(data, pn, 0)
++        # The current step often suffices; validate without a full search.
++        dec = bytes((x - (k + pn) - i * steps.get(slot, 1)) & 255 for i,x in enumerate(s0))
++        ring = dec + dec[:3]
++        key = pn.to_bytes(4,"little")
++        pos = ring.find(key)
++        valid = False
++        while 0 <= pos < SECTOR:
++            marker = dec[(pos + 16) % SECTOR]
++            if marker in _header_markers(typ):
++                h=(dec+dec)[pos:pos+32]
++                count=int.from_bytes(h[22:24],"little")
++                owner=int.from_bytes(h[24:28],"little")
++                if (marker==2 or marker==4 and owner and count<=(PAGE-32)//2
++                        or marker==5 and owner and int.from_bytes(h[20:22],"little")<=PAGE-64):
++                    valid=True
++                    break
++            pos = ring.find(key,pos+1)
++        if valid and (report is None or slot not in report.get("tied_slots",set())):
++            evidence[slot].append({steps.get(slot,1)})
+             continue
+-        good = [st for st in range(256) if st != steps.get(slot) and _anchor(s0, pn, base, st)]
+-        if len(good) == 1:
+-            steps[slot] = good[0]
+-            fixed.append(slot)
++        candidates={st for candidate,st,m in anchor_models(s0,pn,typ) if candidate==k}
++        if candidates:
++            evidence[slot].append(candidates)
++    for slot, observations in evidence.items():
++        common=set.intersection(*observations)
++        if len(common)==1:
++            step=next(iter(common))
++            if report is not None:
++                report.get("tied_slots",set()).discard(slot)
++            if step!=steps.get(slot,1):
++                steps[slot]=step
++                fixed.append(slot)
+     return fixed
+ 
+ 
+diff --git a/decoder/page11.py b/decoder/page11.py
+index 9ebe355..1ca3d5f 100644
+--- a/decoder/page11.py
++++ b/decoder/page11.py
+@@ -12,7 +12,7 @@ OpenSQLAnywhere issue #16 (pete-green):
+ Sector 7 (0xE00..0xFF0) needs the learned correction rows (sector7.py).
+ Without a row for the page's rotation, bytes from 0xE00 on are untrusted.
+ """
+-from rowpage11 import logical_page, find_r0, sector_rotation
++from rowpage11 import logical_page, find_r0, sector_rotation, page_phase
+ 
+ PAGE = 4096
+ ROW_PAGE_TYPES = (5, 7)  # trailer type byte, 0x40 bit cleared ('E', 'G')
+@@ -33,6 +33,14 @@ class Page:
+         self.slot_count = int.from_bytes(lp[22:24], "little")
+         self.owner = int.from_bytes(lp[24:28], "little")
+         self.slots = [int.from_bytes(lp[28 + 2 * i:30 + 2 * i], "little") for i in range(self.slot_count)]
++        self.physical_type = lp[0xff2] & 0xbf
++
++    def valid_directory(self):
++        if not self.owner or self.slot_count > (ROW_END-28)//2:
++            return False
++        nonzero = [s for s in self.slots if s]
++        return (len(set(nonzero))==len(nonzero) and all(
++            2*self.slot_count <= s <= ROW_END-28-3 for s in nonzero))
+ 
+     def rows(self):
+         """Yield (slot index, row bytes, trusted) for live rows.
+@@ -42,41 +50,54 @@ class Page:
+         """
+         starts = sorted(28 + s for s in self.slots if s)
+         nxt = {a: b for a, b in zip(starts, starts[1:] + [ROW_END])}
++        duplicates = {a for a,b in zip(starts,starts[1:]) if a==b}
+         for i, s in enumerate(self.slots):
+             if not s:
+                 continue
+             a = 28 + s
+             n = int.from_bytes(self.buf[a:a + 2], "little")
+             end = a + n
+-            trusted = n >= 3 and end == nxt[a] and end <= self.safe_end
++            trusted = (n >= 3 and end == nxt[a] and end <= self.safe_end
++                       and a >= 28+2*self.slot_count and a <= ROW_END-3
++                       and a not in duplicates)
+             yield i, self.buf[a:end] if n >= 3 else b"", trusted
+ 
+ 
+-def iter_pages(data, kinds=None, c7=None):
+-    """Yield row pages; c7 = load_c7(...) enables sector 7."""
++def iter_pages(data, kinds=None, c7=None, report=None):
++    """Discover anchored row pages by marker and directory, not trailer alone.
++
++    Previously unknown physical types need a completely trusted chain. The
++    catalog/owner and allocation checks then corroborate their role.
++    """
+     for pn in range(1, len(data) // PAGE):
+-        raw = data[pn * PAGE:(pn + 1) * PAGE]
+-        physical_type = raw[0xFF2] & 0xBF
+-        if physical_type == 1:
+-            # Bootstrap owner-1/2 catalog rows share the physical index
+-            # type. Require the independent row marker and owner anchor.
+-            r0 = find_r0(raw[:512], pn)
+-            if r0 is None:
+-                continue
+-            rot = sector_rotation(r0, 0, 0 if pn & 1 else 1)
+-            head = raw[rot:512] + raw[:rot]
+-            if head[16] != 4 or int.from_bytes(head[24:28], "little") not in (1, 2):
+-                continue
+-        elif physical_type not in ROW_PAGE_TYPES:
++        raw = data[pn*PAGE:(pn+1)*PAGE]
++        typ = raw[0xff2] & 0xbf
++        r0 = find_r0(raw[:512],pn)
++        if r0 is None:
++            if report is not None and typ in ROW_PAGE_TYPES:
++                report.setdefault("unanchored_row_type",set()).add(pn)
+             continue
+-        res = logical_page(raw, pn, c7=c7)
+-        if res is None or res[0][16] != 4:
++        rot=sector_rotation(r0,0,page_phase(pn))
++        head=raw[rot:512]+raw[:rot]
++        if head[:4]!=pn.to_bytes(4,"little") or head[16]!=4:
+             continue
+-        p = Page(pn, res[0], res[1])
+-        if physical_type == 1 and (
+-            not 0 < p.slot_count <= (ROW_END - 28) // 2
+-            or not all(t for _, _, t in p.rows())
+-        ):
++        count=int.from_bytes(head[22:24],"little")
++        if count>(ROW_END-28)//2 or not int.from_bytes(head[24:28],"little"):
++            if report is not None:report.setdefault("invalid_directory",set()).add(pn)
+             continue
++        res=logical_page(raw,pn,c7=c7)
++        if res is None or res[0][16]!=4:
++            if report is not None:report.setdefault("invalid_directory",set()).add(pn)
++            continue
++        p=Page(pn,res[0],res[1])
++        if not p.valid_directory():
++            if report is not None:report.setdefault("invalid_directory",set()).add(pn)
++            continue
++        if typ not in ROW_PAGE_TYPES:
++            rows=list(p.rows())
++            if not rows or not all(t for _,_,t in rows):
++                if report is not None:report.setdefault("unconfirmed_variant_row",set()).add(pn)
++                continue
++            if report is not None:report.setdefault("variant_row_type",set()).add(pn)
+         if kinds is None or p.kind in kinds:
+             yield p
+diff --git a/decoder/qbw2012.py b/decoder/qbw2012.py
+index 084357e..8ddaaf9 100644
+--- a/decoder/qbw2012.py
++++ b/decoder/qbw2012.py
+@@ -1,73 +1,127 @@
+-"""Export a QuickBooks 2012 (SQL Anywhere 11) .qbw to SQLite in one step.
++"""Research export of an SA11-style company file to a private SQLite snapshot.
+ 
+-Usage: qbw2012.py COPY.qbw OUT.sqlite
+-
+-Work on a copy of the company file. Steps: find the fill key K and step
+-table (fill11.py), repair steps that hide a page anchor, remove the fill,
+-learn sector-7 rows (exact rows from this file, then the bundled table
+-data/c7_sa11.json learned from the 2012 sample companies, then rows voted
+-from this file), export (export11.py) and run the self-checks (check11.py).
+-Exit status is 1 if a self-check fails.
++Discover fill and rotation from the file's own structural evidence. A known
++SA11 family fingerprint is only a candidate, not a compatibility guarantee.
++Synthetic fixture provenance can be recorded out of band; an unmarked input
++is always a structural candidate, never verified genuine provenance.
+ """
++import argparse
+ import json
+ import os
++import sqlite3
+ import sys
+ import time
++from pathlib import Path
+ 
+ HERE = os.path.dirname(os.path.abspath(__file__))
+ sys.path.insert(0, HERE)
+-import check11  # noqa: E402
+-import export11  # noqa: E402
+-import fill11  # noqa: E402
+-import sector7  # noqa: E402
+-import rowpage11  # noqa: E402
++import check11
++import discovery11
++import export11
++import fill11
++import sector7
++import rowpage11
+ 
+ BUNDLED_C7 = os.path.join(HERE, "..", "data", "c7_sa11.json")
+ 
+ 
+ def load_bundled():
+-    if not os.path.exists(BUNDLED_C7):
+-        return {}
+-    j = json.load(open(BUNDLED_C7))
+-    return {int(k): v for part in ("voted", "exact") for k, v in j[part].items()}
++    return rowpage11.load_c7(BUNDLED_C7) if os.path.exists(BUNDLED_C7) else {}
++
++
++def completeness(path, *, native_style):
++    """Do not report a partial or disagreed export as a successful decode."""
++    with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as db:
++        total,fail,partial,unknown,disagree=db.execute(
++            "SELECT COUNT(*),COALESCE(SUM(failed),0),COALESCE(SUM(long_incomplete),0),"
++            "COALESCE(SUM(catalog_rows IS NULL),0),"
++            "COALESCE(SUM(catalog_rows IS NOT NULL AND exported!=catalog_rows),0)"
++            " FROM _export_report").fetchone()
++        forward=dict(db.execute("SELECT metric,count FROM _forwarding_report"))
++    print(f"decode coverage: {total} reported tables, {fail} failed rows, {partial} incomplete values, "
++          f"{disagree} count disagreements, {unknown} tables without independent counts")
++    structural=not total or fail or partial or disagree or any(
++        forward.get(k,0) for k in ("unresolved","cycles","duplicate_roots","chunk_target_conflicts"))
++    return not structural and not (native_style and unknown)
+ 
+ 
+-def main(src, out):
++def main(src, out, *, c7_path=None, calibration_out=None, fixture=False):
+     t0 = time.time()
+     if not os.path.isfile(src):
+-        sys.exit(f"no such file: {src}")
+-    problem = export11.check_output(out, src)
++        raise ValueError("input is not a regular file")
++    problem = export11.check_output(out,src,*( [c7_path] if c7_path else []))
+     if problem:
+-        sys.exit(problem)
+-    raw = open(src, "rb").read()
+-    if raw[0x2C4:0x2C4 + 28] != b"Sybase Inc., Copyright (c)20":
+-        sys.exit("not a SQL Anywhere 11 .qbw (no SA11 fingerprint at 0x2C4)")
+-    k = fill11.find_k(raw)
+-    steps = fill11.find_steps(raw, k)
+-    fixed = fill11.repair_steps(raw, k, steps)
+-    data = fill11.decode(raw, k, steps)
+-    print(f"fill: K={k}, {len(steps)} step slots, {len(fixed)} repaired ({time.time() - t0:.0f}s)")
+-    fl, kp = rowpage11.learn_flip(data)
+-    print(f"rotation flip at pred 41: {fl} sectors flip, {kp} keep -> FLIP_BELOW={rowpage11.FLIP_BELOW}")
+-    exact, voted, _ = sector7.learn([data])
+-    c7 = {r7: row for r7, row in voted.items() if None not in row}
+-    c7.update(load_bundled())
+-    c7.update(exact)
++        raise ValueError(problem)
++    if calibration_out and (os.path.lexists(calibration_out) or
++            os.path.abspath(calibration_out)==os.path.abspath(out)):
++        raise ValueError("calibration output must be a new path separate from the export")
++    with open(src,"rb") as f:
++        raw=f.read()
++    header=discovery11.discover_header(raw)
++    family=header["family"]
++    print(f"input: {family}, {header['pages']} pages; structural validation required")
++    if fixture:
++        print("out-of-band provenance: research fixture")
++    elif family=="sa11-candidate":
++        print("creating application and interoperability are unverified")
++    k,fill_evidence=fill11.discover_key(raw)
++    fill_steps={}
++    steps=fill11.find_steps(raw,k,report=fill_steps)
++    fixed=fill11.repair_steps(raw,k,steps,report=fill_steps)
++    if fill_steps["tied_slots"]:
++        raise ValueError("additive-fill step evidence remains ambiguous")
++    data=fill11.decode(raw,k,steps)
++    print(f"fill: {fill_evidence['method']}, {fill_evidence['anchor_pages']} corroborated anchors, "
++          f"{len(steps)} step slots, {len(fixed)} repaired ({time.time()-t0:.0f}s)")
++    rotation=rowpage11.discover_rotation(data)
++    print(f"rotation: {rotation['matching_links']} matching row links, "
++          f"phase xor {rotation['phase_xor']} (ambiguous: {rotation['phase_ambiguous']}), "
++          f"cutoff candidates {min(rotation['possible_flip_cutoffs'])}..{max(rotation['possible_flip_cutoffs'])}")
++    if c7_path:
++        c7=rowpage11.load_c7(c7_path)
++        print(f"sector 7: {len(c7)} explicitly supplied correction rows")
++    else:
++        exact,voted,_=sector7.learn([data])
++        # Native calibration is a family-specific fallback, never evidence
++        # of file identity. Do not apply it to a labeled synthetic fixture.
++        c7={r7:row for r7,row in voted.items() if None not in row}
++        if family=="sa11-candidate":
++            c7.update(load_bundled())
++        c7.update(exact)
++        print(f"sector 7: {len(exact)} exact and {len(voted)} voted rows from this file, "
++              f"{len(c7)} total ({time.time()-t0:.0f}s)")
+     if not c7:
+-        sys.exit("no sector-7 calibration rows available; refusing to export without correction data")
+-    print(f"sector 7: {len(exact)} exact and {len(voted)} voted rows from this file, "
+-          f"{len(c7)} in use ({time.time() - t0:.0f}s)")
+-    nconf, nhint = rowpage11.learn_d_hints(data, c7)
+-    print(f"sector 7 multiplier hints: {nconf} confident pages, {nhint} pages hinted ({time.time() - t0:.0f}s)")
+-    json.dump({str(r7): list(row) for r7, row in c7.items()}, open(out + ".c7.json", "w"))
+-    export11.export(data, c7, out)
+-    print(f"exported in {time.time() - t0:.0f}s; self-checks:")
+-    return check11.main(out)
++        raise ValueError("no sector-seven calibration available; use matching --c7 or provide more evidence")
++    nconf,nhint=rowpage11.learn_d_hints(data,c7)
++    print(f"sector 7 multiplier hints: {nconf} confident pages, {nhint} hinted")
++    if calibration_out:
++        fd=os.open(calibration_out,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
++        with os.fdopen(fd,"w") as f:
++            json.dump({str(r7):list(row) for r7,row in c7.items()},f)
++    export11.export(data,c7,out,fixture=fixture)
++    print(f"exported in {time.time()-t0:.0f}s; self-checks:")
++    complete=completeness(out,native_style=family!="qbsynth-qbw")
++    # A research snapshot may be useful for diagnostics but will not be
++    # promoted as successful if either structural or accounting checks fail.
++    accounting=check11.main(out)
++    return int(bool(accounting) or not complete)
++
++
++def cli(argv=None):
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("source")
++    parser.add_argument("output")
++    parser.add_argument("--c7",help="explicit local matching sector-seven calibration JSON")
++    parser.add_argument("--calibration-out",help="optional new private calibration artifact")
++    parser.add_argument("--research-fixture",action="store_true",
++                        help="record out-of-band research provenance (does not affect decoding)")
++    args=parser.parse_args(argv)
++    try:
++        return main(args.source,args.output,c7_path=args.c7,calibration_out=args.calibration_out,fixture=args.research_fixture)
++    except (ValueError,OSError,sqlite3.Error) as exc:
++        print(f"reader refused input: {exc}",file=sys.stderr)
++        return 1
+ 
+ 
+-if __name__ == "__main__":
+-    if len(sys.argv) != 3:
+-        sys.exit("usage: qbw2012.py COPY.qbw OUT.sqlite\n"
+-                 "  decodes a copy of a QuickBooks 2012 company file, exports it to OUT.sqlite\n"
+-                 "  and runs the self-checks (exit status 1 if one fails)")
+-    sys.exit(main(*sys.argv[1:3]))
++if __name__=="__main__":
++    sys.exit(cli())
+diff --git a/decoder/rowpage11.py b/decoder/rowpage11.py
+index 2491df4..39e46df 100644
+--- a/decoder/rowpage11.py
++++ b/decoder/rowpage11.py
+@@ -17,8 +17,14 @@ SECTOR = 512
+ def load_c7(path):
+     """Sector-7 correction rows written by sector7.py, keyed by r7."""
+     import json
+-    j = json.load(open(path))
+-    return {int(k): v for part in ("voted", "exact") for k, v in j[part].items()}
++    with open(path) as f:
++        j = json.load(f)
++    rows = ({int(k): v for part in ("voted", "exact") for k,v in j.get(part,{}).items()}
++            if "voted" in j or "exact" in j else {int(k):v for k,v in j.items()})
++    if not all(0<=k<512 and isinstance(v,list) and len(v)==496
++               and all(type(x) is int and 0<=x<=16 for x in v) for k,v in rows.items()):
++        raise ValueError("invalid sector-seven calibration")
++    return rows
+ 
+ 
+ def find_r0(sec0, pn):
+@@ -161,15 +167,11 @@ def learn_d_hints(data, c7, window=48, margin=20):
+         r0 = find_r0(pg[:SECTOR], pn)
+         if r0 is None:
+             continue
+-        q = 0 if pn & 1 else 1
++        q = page_phase(pn)
+         r7 = sector7_rotation(r0, q)
+         if r7 not in c7 or (N7 - r7) % SECTOR > N7 - 16:
+             continue
+-        head = bytearray()
+-        for s in range(7):
+-            sec = pg[s * SECTOR:(s + 1) * SECTOR]
+-            rot = sector_rotation(r0, s, q)
+-            head += sec[rot:] + sec[:rot]
++        head = unrotate_head(pg,pn,r0,q)
+         if head[16] != 4:
+             continue
+         count = int.from_bytes(head[22:24], "little")
+@@ -197,80 +199,146 @@ def learn_d_hints(data, c7, window=48, margin=20):
+     return len(conf), len(D_HINT)
+ 
+ 
+-FLIP_BELOW = 42  # per-file; learn_flip() sets it from row chaining (decoder-fix, see second_pass_report.md)
++FLIP_BELOW = 42  # legacy prior; discover_rotation() establishes a file profile
++PHASE_XOR = 0
++ROTATION_EVIDENCE = None
+ 
+ 
+-def learn_flip(data, probe=41):
+-    """Decide whether a predicted rotation of exactly 41 flips (+256).
++def page_phase(pn):
++    return (0 if pn & 1 else 1) ^ PHASE_XOR
+ 
+-    The upstream rule (NOTES F15) flips pred <= 41; on Rock Castle that held.
+-    On the 4 D.G.'s file every decisive sector with pred == 41 keeps (0 flips),
+-    so the cut is learned per file: for every sector 1..6 with pred == probe
+-    on a row page, count rows that chain with pred vs pred + 256.
+-    Returns (flip votes, keep votes) and sets FLIP_BELOW accordingly.
++
++def _rot(sec, amount):
++    return sec[amount:] + sec[:amount]
++
++
++def _row_pairs(head):
++    """Pairs derived only from a complete, nonoverlapping sector-0 directory."""
++    if len(head) < 28 or head[16] != 4:
++        return ()
++    count = int.from_bytes(head[22:24], "little")
++    if not count or 28 + 2 * count > len(head):
++        return ()
++    starts = [28 + x for i in range(count)
++              if (x := int.from_bytes(head[28+2*i:30+2*i], "little"))]
++    if len(set(starts)) != len(starts) or any(a < 28+2*count or a > 4089 for a in starts):
++        return ()
++    starts.sort()
++    return tuple((a,b) for a,b in zip(starts,starts[1:]+[4092]) if b-a>=3)
++
++
++def _sector_chain_score(sec, amount, pairs, sector):
++    lp = _rot(sec, amount)
++    start = sector * SECTOR
++    return sum(int.from_bytes(lp[a-start:a-start+2],"little")==b-a
++               for a,b in pairs if start <= a and a+2 <= start+SECTOR)
++
++
++def discover_rotation(data):
++    """Learn parity phase and all possible flip cutoffs from row links.
++
++    Compare both half-sector orientations for every observed prediction.
++    The two parity phases are hypotheses, evaluated independently. A tied
++    cutoff interval is returned as uncertainty; the established structural
++    prior is used only within that interval, never against observed evidence.
++    No page-specific offset or single prediction (e.g. 41) is baked in.
+     """
+-    global FLIP_BELOW
+-    flips = keeps = 0
+-    for pn in range(1, len(data) // 4096):
+-        pg = data[pn * 4096:(pn + 1) * 4096]
+-        if pg[0xFF2] & 0xBF not in (5, 7):
+-            continue
+-        r0 = find_r0(pg[:SECTOR], pn)
+-        if r0 is None:
+-            continue
+-        q = 0 if pn & 1 else 1
+-        preds = [(r0 - 2 * ((s + q) // 2)) % SECTOR for s in range(7)]
+-        if probe not in preds[1:]:
+-            continue
+-        sec0 = pg[:SECTOR]
+-        rot0 = preds[0] + 256 if preds[0] < probe else preds[0]
+-        head = sec0[rot0:] + sec0[:rot0]
+-        if preds[0] == probe:
+-            continue
+-        if head[16] != 4:
+-            continue
+-        lp = bytearray()
+-        for s in range(7):
+-            p = preds[s]
+-            rot = p + 256 if p < probe else p
+-            sec = pg[s * SECTOR:(s + 1) * SECTOR]
+-            lp += sec[rot:] + sec[:rot]
+-        cnt = int.from_bytes(lp[22:24], "little")
+-        starts = sorted(28 + int.from_bytes(lp[28 + 2 * i:30 + 2 * i], "little") for i in range(cnt)
+-                        if int.from_bytes(lp[28 + 2 * i:30 + 2 * i], "little"))
+-        for s in range(1, 7):
+-            if preds[s] != probe:
+-                continue
+-            pairs = [(a, b) for a, b in zip(starts, starts[1:]) if s * SECTOR <= a < (s + 1) * SECTOR - 2 and b <= 3584]
+-            sec = pg[s * SECTOR:(s + 1) * SECTOR]
+-            sc = []
+-            for cand in (probe, probe + 256):
+-                L = sec[cand:] + sec[:cand]
+-                sc.append(sum(int.from_bytes(L[a - s * SECTOR:a - s * SECTOR + 2], "little") == b - a for a, b in pairs))
+-            if sc[0] > sc[1]:
+-                keeps += 1
+-            elif sc[1] > sc[0]:
+-                flips += 1
+-    FLIP_BELOW = probe + 1 if flips > keeps else probe
+-    return flips, keeps
++    global FLIP_BELOW, PHASE_XOR, ROTATION_EVIDENCE
++    scores = [ [[0]*SECTOR, [0]*SECTOR] for _ in range(2)]
++    decisive = [ [0,0] for _ in range(2)]
++    checked=0
++    for pn in range(1,len(data)//4096):
++        raw=data[pn*4096:(pn+1)*4096]
++        r0=find_r0(raw[:SECTOR],pn)
++        if r0 is None:continue
++        head=_rot(raw[:SECTOR],r0)
++        pairs=_row_pairs(head)
++        if not pairs:continue
++        checked+=1
++        for phase in (0,1):
++            q=(0 if pn&1 else 1)^phase
++            for sec_no in range(1,7):
++                if not any(sec_no*SECTOR<=a and a+2<=(sec_no+1)*SECTOR for a,b in pairs):
++                    continue
++                pred=(r0-2*((sec_no+q)//2))%SECTOR
++                sec=raw[sec_no*SECTOR:(sec_no+1)*SECTOR]
++                a=_sector_chain_score(sec,pred,pairs,sec_no)
++                b=_sector_chain_score(sec,(pred+256)%SECTOR,pairs,sec_no)
++                scores[phase][0][pred]+=a
++                scores[phase][1][pred]+=b
++                if a>b:decisive[phase][0]+=1
++                elif b>a:decisive[phase][1]+=1
++    candidates=[]
++    for phase in (0,1):
++        noflip,flip=scores[phase]
++        score=sum(noflip)
++        candidates.append((score,phase,0))
++        for cut in range(1,257):
++            score+=flip[cut-1]-noflip[cut-1]
++            candidates.append((score,phase,cut))
++    best=max(x[0] for x in candidates)
++    winners=[(phase,cut) for score,phase,cut in candidates if score==best]
++    phase,cut=min(winners,key=lambda v:(v[0]!=0,abs(v[1]-42),v[1]))
++    PHASE_XOR=phase;FLIP_BELOW=cut
++    possible=[c for q,c in winners if q==phase]
++    ROTATION_EVIDENCE={"pages_with_row_links":checked,"matching_links":best,
++                       "phase_xor":phase,"flip_below":cut,
++                       "phase_ambiguous":len({q for q,_ in winners})>1,
++                       "possible_flip_cutoffs":possible,
++                       "flip_cutoff_ambiguous":len(possible)>1,
++                       "decisive_keep_sectors":decisive[phase][0],
++                       "decisive_flip_sectors":decisive[phase][1]}
++    return dict(ROTATION_EVIDENCE)
++
++
++def learn_flip(data, probe=None):
++    """Compatibility wrapper: derive the complete rotation profile."""
++    evidence=discover_rotation(data)
++    return evidence["decisive_flip_sectors"],evidence["decisive_keep_sectors"]
+ 
+ 
+ def sector_rotation(r0, s, q):
+-    """Rotation of sector s. The pair-wise prediction drops by 2 per pair;
+-    below 42 the true rotation is the prediction + 256 (OpenSQLAnywhere#16
+-    section 1.4). On SA11 the cut is exact: every decisive sector with a
+-    prediction <= 41 is flipped, none >= 43 is (NOTES F15)."""
++    """Predict a sector from the derived file profile; sector 0 is measured."""
++    if s==0:
++        return r0
+     pred = (r0 - 2 * ((s + q) // 2)) % SECTOR
+-    return pred + 256 if pred < FLIP_BELOW else pred
++    return (pred + 256) % SECTOR if pred < FLIP_BELOW else pred
+ 
+ 
+ def sector7_rotation(r0, q):
+-    """r7 = rot6 on odd pages, rot6 - 2 on even pages (#16 section 4.1),
+-    with the same +256 flip below 42 as the other sectors."""
+-    rot6 = sector_rotation(r0, 6, q)
+-    r7 = rot6 if q == 0 else (rot6 - 2) % SECTOR
+-    return r7 + 256 if r7 < FLIP_BELOW else r7
+-
++    """Use the same pair formula and derived cutoff, without double flipping."""
++    return sector_rotation(r0,7,q)
++
++
++def unrotate_head(page,pn,r0,q):
++    """Use the directly observed anchor; let local row-chain evidence override
++    a predicted half-sector rotation for ordinary row pages."""
++    head=_rot(page[:SECTOR],r0)
++    pairs=_row_pairs(head)
++    parts=[head]
++    for i in range(1,7):
++        sec=page[i*SECTOR:(i+1)*SECTOR]
++        rot=sector_rotation(r0,i,q)
++        alt=(rot+256)%SECTOR
++        # Only direct, exact row-length evidence can override the model.
++        if pairs and _sector_chain_score(sec,alt,pairs,i)>_sector_chain_score(sec,rot,pairs,i):
++            rot=alt
++        parts.append(_rot(sec,rot))
++    return b"".join(parts)
++
++
++def sector7_options(r0,q,c7):
++    """Explore a second half-sector candidate only at an ambiguous cutoff or
++    if the predicted correction row is unavailable."""
++    primary=sector7_rotation(r0,q)
++    alternate=(primary+256)%SECTOR
++    pred=(r0-2*((7+q)//2))%SECTOR
++    possible=ROTATION_EVIDENCE.get("possible_flip_cutoffs",[]) if ROTATION_EVIDENCE else []
++    uncertain=(possible and min(possible)<=pred<max(possible))
++    # Legacy per-file boundary test remains available without discovery.
++    if primary not in c7 or uncertain or (not ROTATION_EVIDENCE and primary in (41,297)):
++        return [r for r in (primary,alternate) if r in c7]
++    return [primary]
+ 
+ def logical_page(page, pn, q=None, c7=None):
+     """Un-rotate a decoded row page. Returns (logical page, sector 7 ok)."""
+@@ -279,18 +347,14 @@ def logical_page(page, pn, q=None, c7=None):
+         return None
+     CUR_PN[0] = pn
+     if q is None:
+-        q = 0 if pn & 1 else 1
+-    out = bytearray()
+-    for s in range(7):
+-        sec = page[s * SECTOR:(s + 1) * SECTOR]
+-        rot = sector_rotation(r0, s, q)
+-        out += sec[rot:] + sec[:rot]
++        q = page_phase(pn)
++    out = bytearray(unrotate_head(page,pn,r0,q))
+     r7 = sector7_rotation(r0, q)
+     s7 = None
+     if c7:
+         # r7 at the flip boundary (41 / 297): the cut is per file (learn_flip);
+         # try both rotations and keep the one that chains more sector-7 rows.
+-        cands = [r7] + ([297 if r7 == 41 else 41] if r7 in (41, 297) else [])
++        cands = sector7_options(r0,q,c7)
+         best = None
+         for rr in cands:
+             if rr in c7:
+diff --git a/decoder/schema11.py b/decoder/schema11.py
+index 4308fd3..61e2c6b 100644
+--- a/decoder/schema11.py
++++ b/decoder/schema11.py
+@@ -61,7 +61,7 @@ def parse_tabcol(row):
+         return None
+     n = r[38]
+     name = r[39:39 + n]
+-    if not re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_$#@]*", name):
++    if len(name)!=n or not re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_$#@]*", name):
+         return None
+     table_id, column_id, domain = struct.unpack_from("<IIH", r, 4)
+     if table_id >= 1 << 20 or not 0 < column_id < 4096 or domain not in DOMAINS:
+@@ -78,24 +78,23 @@ def parse_tabcol(row):
+     )
+ 
+ 
+-def load_names(data, c7=None, *, pages=None):
++def load_names(data, c7=None, *, pages=None, owner=1):
+     """table_id -> name from ISYSTAB rows (owner id 1): +4 u32 table_id,
+     +54 u8 name length, +55 name (OpenQBW#22 section 5.3)."""
+     names = {}
+     for p in (iter_pages(data, c7=c7) if pages is None else pages):
+-        if p.owner != 1:
++        if p.owner != owner:
+             continue
+         for _, row, trusted in p.rows():
+-            r = strip_extra(row)
+-            if not trusted or len(r) < 56:
++            if not trusted:
+                 continue
+-            name = r[55:55 + r[54]]
+-            if re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", name):
+-                names[struct.unpack_from("<I", r, 4)[0]] = name.decode()
++            parsed=parse_tabname(row)
++            if parsed:
++                names[parsed[0]]=parsed[1]
+     return names
+ 
+ 
+-def load_schema(data, c7=None, *, pages=None):
++def load_schema(data, c7=None, *, pages=None, owner=2):
+     """table_id -> list of column dicts sorted by column_id.
+ 
+     One definition per (table_id, column_id): most frequent, ties to the
+@@ -104,7 +103,7 @@ def load_schema(data, c7=None, *, pages=None):
+     seen = collections.defaultdict(collections.Counter)
+     defs = {}
+     for p in (iter_pages(data, c7=c7) if pages is None else pages):
+-        if p.owner != 2:
++        if p.owner != owner:
+             continue
+         for _, row, trusted in p.rows():
+             if not trusted:
+@@ -126,6 +125,62 @@ def load_schema(data, c7=None, *, pages=None):
+     return dict(tables)
+ 
+ 
++class CatalogDiscoveryError(ValueError):
++    pass
++
++
++def parse_tabname(row):
++    """Recognize a table-name row by its structural offsets and bounds."""
++    r=strip_extra(row)
++    if len(r)<56:return None
++    length=r[54]
++    name=r[55:55+length]
++    if len(name)!=length or not re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*",name):
++        return None
++    tid=struct.unpack_from("<I",r,4)[0]
++    if not 0<tid<1<<20:return None
++    return tid,name.decode()
++
++
++def discover_catalogs(pages):
++    """Derive table/column catalog owner IDs from self-identifying records.
++
++    The ISYSTAB row that describes ISYSTAB itself must name the physical
++    owner, and the referenced ISYSTABCOL owner must contain definitions for
++    both catalogs. Confirm the actual column identity layouts instead of
++    assuming owner IDs one and two. Refuse competing self-consistent pairs.
++    """
++    groups=collections.defaultdict(list)
++    for p in pages.values() if hasattr(pages,"values") else pages:
++        groups[p.owner].append(p)
++    pairs=[]
++    for owner,pp in groups.items():
++        candidates={}
++        # Short-circuit owners that have no self-describing table record.
++        for p in pp:
++            for _,row,trusted in p.rows():
++                if not trusted:continue
++                parsed=parse_tabname(row)
++                if parsed and parsed[1].upper() in ("ISYSTAB","ISYSTABLE","ISYSTABCOL"):
++                    candidates.setdefault(parsed[1].upper(),set()).add(parsed[0])
++        self_ids=candidates.get("ISYSTAB",set())|candidates.get("ISYSTABLE",set())
++        if self_ids!={owner}:continue
++        for column_owner in candidates.get("ISYSTABCOL",set()):
++            if column_owner==owner or column_owner not in groups:continue
++            names=load_names(b"",pages=pp,owner=owner)
++            cols=load_schema(b"",pages=groups[column_owner],owner=column_owner)
++            if not cols.get(owner) or not cols.get(column_owner):continue
++            required_table={"table_id","table_name","count"}
++            required_col={"table_id","column_id","domain_id","column_name"}
++            if not required_table <= {c["name"].lower() for c in cols[owner]}:continue
++            if not required_col <= {c["name"].lower() for c in cols[column_owner]}:continue
++            if not set(names)&set(cols):continue
++            pairs.append((owner,column_owner,names,cols))
++    if len(pairs)!=1:
++        raise CatalogDiscoveryError("no uniquely corroborated self-describing catalog pair")
++    return pairs[0]
++
++
+ def read_numeric(r, o):
+     k, ctrl = r[o], r[o + 1]
+     digits = r[o + 2:o + 2 + k]
+@@ -135,8 +190,12 @@ def read_numeric(r, o):
+     for x in reversed(digits):
+         coef = coef * 100 + x
+     exp = (ctrl & 0x7F) - 64
+-    val = decimal.Decimal(coef).scaleb(2 * exp) if coef else decimal.Decimal(0)
+-    return (-val if ctrl & 0x80 else val), o + 2 + k
++    # The decimal context may have precision 28 (or less). Scaling
++    # through that context would round valid stored NUMERIC coefficients.
++    # Construct the exact Decimal tuple instead; no arithmetic rounding.
++    val=(decimal.Decimal((int(bool(ctrl&0x80)),tuple(map(int,str(coef))),2*exp))
++         if coef else decimal.Decimal(0))
++    return val, o + 2 + k
+ 
+ 
+ def read_text(r, o, width, *, extended_255=False, short_binary=False):
+diff --git a/decoder/sector7.py b/decoder/sector7.py
+index 6c697ea..45faf72 100644
+--- a/decoder/sector7.py
++++ b/decoder/sector7.py
+@@ -20,7 +20,7 @@ import os
+ import sys
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from rowpage11 import _plausibility, _sector7_candidates, find_r0, logical_page, sector7_rotation  # noqa: E402
++from rowpage11 import _plausibility, _sector7_candidates, find_r0, logical_page, sector7_rotation, page_phase  # noqa: E402
+ 
+ INV = {x: pow(x, -1, 256) for x in range(1, 256, 2)}
+ N7 = 496
+@@ -32,16 +32,14 @@ FIT_TABLE = bytes(x <= 16 for x in range(256))
+ 
+ 
+ def r7_for(pn, r0):
+-    return sector7_rotation(r0, 0 if pn & 1 else 1)
++    return sector7_rotation(r0, page_phase(pn))
+ 
+ 
+ def sector7_pages(data):
+     for pn in range(1, len(data) // 4096):
+         pg = data[pn * 4096:(pn + 1) * 4096]
+-        if pg[0xFF2] & 0xBF != 5:
+-            continue
+         r0 = find_r0(pg[:512], pn)
+-        if r0 is not None:
++        if r0 is not None and pg[(r0+16)%512] == 4:
+             yield pn, r7_for(pn, r0), pg
+ 
+ 
+diff --git a/tests/test_discovery_variants.py b/tests/test_discovery_variants.py
+new file mode 100644
+index 0000000..9203afb
+--- /dev/null
++++ b/tests/test_discovery_variants.py
+@@ -0,0 +1,297 @@
++"""Independent structural fixtures: no qbsynth writer/reader dependency."""
++import hashlib
++import json
++import random
++import sqlite3
++import struct
++import tempfile
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import bitmap11
++import dbspace11
++import discovery11
++import export11
++import fill11
++import rowpage11 as rp
++import schema11
++
++
++def row_page(pn, *, owner=93, typ=5, rng=None):
++    """Construct a packed page with independently varied row extents."""
++    rng=rng or random.Random(pn)
++    page=bytearray(4096)
++    struct.pack_into("<I",page,0,pn)
++    page[16:18]=bytes([4,pn%4])
++    rows=[]
++    while sum(map(len,rows))<3300:
++        n=rng.randrange(43,95)
++        rows.append(struct.pack("<H",n)+rng.randbytes(n-2))
++    pos=4092-sum(map(len,rows))
++    struct.pack_into("<HHI",page,20,pos-28,len(rows),owner)
++    for i,row in enumerate(rows):
++        struct.pack_into("<H",page,28+2*i,pos-28)
++        page[pos:pos+len(row)]=row
++        pos+=len(row)
++    page[6:16]=page[4082:4092]
++    page[18:20]=page[4080:4082]
++    page[4080:]=bytes(16)
++    page[0xff2]=typ
++    return bytes(page)
++
++
++def rotate_independently(page,pn,anchor,phase,cutoff):
++    out=bytearray(page)
++    q=(pn%2==0)^bool(phase)
++    for sector in range(7):
++        amount=anchor if sector==0 else (anchor-2*((sector+q)//2))%512
++        if sector and amount<cutoff:
++            amount=(amount+256)%512
++        lo=sector*512
++        v=page[lo:lo+512]
++        out[lo:lo+512]=v[-amount:]+v[:-amount] if amount else v
++    return bytes(out)
++
++
++def pack_map(data,n,stride,offset,delta,lsb,live,free):
++    for pn in range(1,n,stride):
++        start=pn*4096
++        struct.pack_into("<I",data,start,pn)
++        data[start+16]=2
++        data[start+0xff2]=9
++        sets=[free]+[{p for p,t in live.items() if t<k} for k in range(1,5)]
++        for j,subset in enumerate(sets):
++            for p in subset:
++                bit=p-(pn+delta)
++                if 0<=bit<stride:
++                    b,i=divmod(bit,8)
++                    data[start+offset+j*(stride//8)+b]|=1<<(i if lsb else 7-i)
++
++
++def catalog_name(tid,name):
++    label=name.encode()
++    r=bytearray(55+len(label))
++    struct.pack_into("<H",r,0,len(r))
++    struct.pack_into("<I",r,4,tid)
++    r[54]=len(label);r[55:]=label
++    return bytes(r)
++
++
++def catalog_column(tid,cid,name,domain=2):
++    label=name.encode()
++    r=bytearray(39+len(label))
++    struct.pack_into("<H",r,0,len(r))
++    struct.pack_into("<IIH",r,4,tid,cid,domain)
++    r[14:16]=b"\x01N"
++    struct.pack_into("<I",r,16,4)
++    struct.pack_into("<Q",r,22,(tid<<12)+cid)
++    r[38]=len(label);r[39:]=label
++    return bytes(r)
++
++
++def fake_page(pn,owner,rows,kind=0):
++    return SimpleNamespace(pn=pn,owner=owner,kind=kind,
++                           rows=lambda:iter((i,r,True) for i,r in enumerate(rows)))
++
++
++class DiscoveryVariants(unittest.TestCase):
++    def setUp(self):
++        self.old=(rp.PHASE_XOR,rp.FLIP_BELOW,rp.ROTATION_EVIDENCE)
++
++    def tearDown(self):
++        rp.PHASE_XOR,rp.FLIP_BELOW,rp.ROTATION_EVIDENCE=self.old
++
++    def test_key_recovery_without_any_pure_fill_sector(self):
++        # The independently made stream has no pure-fill sectors: use
++        # modulo equations on wrapped page number anchors instead.
++        rng=random.Random(155)
++        for key in (0,37,239):
++            raw=bytearray(4096)
++            for pn in range(1,17):
++                page=bytearray(rng.randbytes(4096))
++                struct.pack_into("<I",page,0,pn)
++                page[16]=4
++                struct.pack_into("<HI",page,22,2,954)
++                struct.pack_into("<HH",page,28,123,222)
++                page[0xff2]=6 if pn%2 else 5
++                page=rotate_independently(bytes(page),pn,(507+pn)%512,0,46)
++                rawpage=bytearray(page)
++                for sector in range(8):
++                    n=512 if sector<7 else 496
++                    step=(31*((pn+sector+1)//2)+5)%256
++                    for i in range(n):
++                        rawpage[sector*512+i]=(page[sector*512+i]+key+pn+sector+i*step)%256
++                raw.extend(rawpage)
++            self.assertFalse(fill11.pure_fill_votes(raw))
++            got,evidence=fill11.discover_key(raw)
++            self.assertEqual(got,key)
++            self.assertEqual(evidence["method"],"anchors")
++            self.assertEqual(evidence["anchor_pages"],16)
++
++    def test_wrong_step_repaired_from_variant_page_anchor(self):
++        page=row_page(1,typ=6)
++        page=rotate_independently(page,1,511,0,42)
++        k,step=77,183
++        sec=bytes((x+k+1+i*step)%256 for i,x in enumerate(page[:512]))
++        data=bytes(4096)+sec+page[512:]
++        steps={1:12}
++        self.assertEqual(fill11.repair_steps(data,k,steps),[1])
++        self.assertEqual(steps[1],step)
++
++    def test_rotations_discover_both_parities_and_varied_cutoffs(self):
++        for phase,cutoff in ((0,23),(1,96),(1,173)):
++            expected={};raw=bytearray(4096)
++            for pn in range(1,35):
++                src=row_page(pn)
++                expected[pn]=src[:3584]
++                anchor=cutoff-12+pn
++                raw.extend(rotate_independently(src,pn,anchor,phase,cutoff))
++            result=rp.discover_rotation(raw)
++            self.assertEqual(result["phase_xor"],phase)
++            self.assertFalse(result["phase_ambiguous"])
++            self.assertIn(cutoff,result["possible_flip_cutoffs"])
++            self.assertGreater(result["matching_links"],300)
++            for pn,src in expected.items():
++                got=raw[pn*4096:(pn+1)*4096]
++                anc=rp.find_r0(got[:512],pn)
++                self.assertEqual(rp.unrotate_head(got,pn,anc,rp.page_phase(pn)),src)
++
++    def test_relocated_catalog_owner_ids_are_discovered(self):
++        owner,column,application=88,729,52
++        pages={17:fake_page(17,owner,[catalog_name(t,n) for t,n in
++                        ((owner,"ISYSTAB"),(column,"ISYSTABCOL"),(application,"widgets"))]),
++               9:fake_page(9,column,[catalog_column(t,i,n)
++                    for t,cols in ((owner,("table_id","count","table_name")),
++                         (column,("table_id","column_id","domain_id","column_name")),
++                         (application,("part_id","name")))
++                    for i,n in enumerate(cols,1)])}
++        tid,cid,names,schemas=schema11.discover_catalogs(pages)
++        self.assertEqual((tid,cid),(owner,column))
++        self.assertEqual(names[application],"widgets")
++        self.assertEqual(schemas[application][0]["name"],"part_id")
++        # A second plausible self-identifying pair must not win by order.
++        pages[18]=fake_page(18,44,[catalog_name(44,"ISYSTAB"),catalog_name(45,"ISYSTABCOL")])
++        pages[19]=fake_page(19,45,[catalog_column(t,i,n)
++            for t,cols in ((44,("table_id","table_name","count")),
++                           (45,("table_id","column_id","domain_id","column_name")))
++            for i,n in enumerate(cols,1)])
++        with self.assertRaises(schema11.CatalogDiscoveryError):
++            schema11.discover_catalogs(pages)
++
++    def test_bitmap_inline_values_preserve_unicode_cp1252_bytes(self):
++        # 0x80 decodes as a Euro sign; other CP1252 positions may be
++        # undefined but must survive exactly through the legacy walker.
++        bm=bitmap11.Bitmap(512,frozenset({7,15,23,31,255}))
++        raw=bitmap11.encode_bitmap(bm)
++        self.assertEqual(discovery11.bitmap_value({},schema11.decode_text(raw),512),bm.pages)
++
++    def test_catalog_map_claims_and_stale_headers(self):
++        owner,tid=5,201
++        cols=[dict(name=n,domain=d,width=w,nullable=False) for n,d,w in
++            (("table_id",2,4),("count",2,4),("table_name",7,40),
++             ("tab_page_list",31,32767),("ext_page_list",31,32767))]
++        def blob(b):
++            return bytes([len(b)])+b
++        a=bitmap11.encode_bitmap(bitmap11.Bitmap(64,frozenset({7})))
++        b=bitmap11.encode_bitmap(bitmap11.Bitmap(64,frozenset({9})))
++        body=struct.pack("<ii",tid,2)+blob(b"widgets")+blob(a)+blob(b)
++        # row length and flags precede all nonnullable values.
++        r=struct.pack("<HB",len(body)+3,0)+body
++        pages={4:fake_page(4,owner,[r]),7:fake_page(7,tid,[]),
++               9:fake_page(9,tid,[],17),11:fake_page(11,tid,[])}
++        got=discovery11.catalog_evidence(pages,owner,{tid:"widgets"},{owner:cols},64)
++        self.assertEqual(got.counts,{tid:2})
++        self.assertEqual(got.claims,{7,9})
++        self.assertEqual(got.expected_free,{11})
++        pages[7].owner=500
++        with self.assertRaises(discovery11.DiscoveryError):
++            discovery11.catalog_evidence(pages,owner,{tid:"widgets"},{owner:cols},64)
++
++    def test_map_geometry_from_multiple_regions_and_nondefault_bit_order(self):
++        n=141
++        data=bytearray(n*4096)
++        struct.pack_into("<IIHHI",data,0x10,3,dbspace11.MAGIC,202,17,n)
++        live={2:0,5:1,11:2,14:3,19:0,29:3,40:2,61:1,67:3,
++              71:2,83:0,93:1,107:0,120:2,131:3,136:1}
++        free={4,7,17,21,59,69,102,134,140}
++        pack_map(data,n,64,44,-1,False,live,free)
++        pages={pn:SimpleNamespace(kind=k) for pn,k in live.items()}
++        pages[4]=SimpleNamespace(kind=0)  # stale row header
++        with patch.object(dbspace11,"head_sectors",
++                          side_effect=lambda d,pn,sectors=7:d[pn*4096:pn*4096+sectors*512]):
++            got=dbspace11.discover_allocation(data,pages,claims=live,expected_free={4})
++            self.assertEqual(got.free_pages,free)
++            self.assertEqual((got.stride,got.offset,got.base_delta,got.lsb_first),(64,44,-1,False))
++            self.assertEqual(got.category_checks,len(live))
++            with self.assertRaises(dbspace11.MapError):
++                dbspace11.discover_allocation(data,pages,claims=set(live)|{4},expected_free={4})
++
++    def test_explicit_synthetic_fingerprint_and_checksum(self):
++        body=b"s"*4096
++        raw=bytearray(4096)+body
++        struct.pack_into("<IIHHI",raw,0x10,3,dbspace11.MAGIC,201,12,2)
++        info=dict(format="qbsynth-discovery",version=1,pages=2,
++                  body_sha256=hashlib.sha256(body).hexdigest())
++        label=json.dumps(info).encode()
++        raw[0x400:0x400+len(label)]=label
++        self.assertEqual(discovery11.discover_header(raw)["family"],"qbsynth-discovery")
++        raw[-1]^=1
++        with self.assertRaises(discovery11.DiscoveryError):
++            discovery11.discover_header(raw)
++
++    def test_native_fingerprint_location_and_version_derived_not_fixed(self):
++        data=bytearray(4096)
++        struct.pack_into("<IIHHI",data,0x10,3,dbspace11.MAGIC,208,19,1)
++        stamp=b"Sybase Inc., Copyright (c)2009 11.0"
++        data[0x200:0x200+len(stamp)]=stamp
++        h=discovery11.discover_header(data)
++        self.assertEqual(h["format_version"],(208,19))
++        self.assertTrue(h["engine_version_confirmed"])
++        data[0x200:0x200+len(stamp)]=stamp.replace(b"11.0",b"17.0")
++        with self.assertRaises(discovery11.DiscoveryError):
++            discovery11.discover_header(data)
++
++    def test_numeric_precision_independent_of_decimal_context(self):
++        import decimal
++        from decimal import Decimal
++        # Twenty base-100 digits = forty significant decimal digits.
++        digits=bytes([98]*20)
++        with decimal.localcontext() as context:
++            context.prec=6
++            got,end=schema11.read_numeric(bytes([20,0x80|63])+digits,0)
++        self.assertEqual(got,Decimal("-"+"98"*19+".98"))
++        self.assertEqual(end,22)
++
++    def test_calibration_flat_json_and_bounds(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path=Path(directory)/"calibration.json"
++            path.write_text(json.dumps({"100":[4]*496}))
++            self.assertEqual(rp.load_c7(path),{100:[4]*496})
++            path.write_text(json.dumps({"100":[17]*496}))
++            with self.assertRaises(ValueError):
++                rp.load_c7(path)
++
++    def test_atomic_output_preserves_existing_on_sql_creation_failure(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path=Path(directory)/"old.sqlite"
++            conn=sqlite3.connect(path);conn.execute("CREATE TABLE safe(n)")
++            conn.execute("INSERT INTO safe VALUES(42)");conn.commit();conn.close()
++            old=path.read_bytes()
++            p=fake_page(1,999,[b"anything"])
++            p.slots=[1]
++            fields=[dict(name="n",domain=2,width=4,nullable=False)]
++            with patch.object(export11,"iter_pages",return_value=[p]), \
++                    patch.object(export11,"load_names",return_value={999:"_export_report"}), \
++                    patch.object(export11,"load_schema",return_value={999:fields}), \
++                    patch.object(export11,"forwarding",return_value=(set(),set(),{})), \
++                    patch.object(export11,"walk",return_value={"n":1}), \
++                    patch.object(export11.catalog11,"catalog_pages",return_value=[]):
++                with self.assertRaises(sqlite3.Error):
++                    export11.export(b"",{},path)
++            self.assertEqual(path.read_bytes(),old)
++            self.assertEqual(set(Path(directory).iterdir()),{path})
++
++
++if __name__=="__main__":unittest.main()

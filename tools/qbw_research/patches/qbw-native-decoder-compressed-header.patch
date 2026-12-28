@@ -1,0 +1,59 @@
+--- a/decoder/schema11.py
++++ b/decoder/schema11.py
+@@ -265,15 +265,26 @@
+     import zlib
+     if data is None or len(data) < ref.total or not 0 <= ref.usize <= 64 * 1024 * 1024:
+         return None
+-    try:
+-        stream = zlib.decompressobj()
+-        plain = stream.decompress(data[14:ref.total], ref.usize + 1)
+-        if (not stream.eof or stream.unused_data or stream.unconsumed_tail
+-                or len(plain) != ref.usize):
+-            return None
+-        return plain
+-    except zlib.error:
+-        return None
++    # Both observed variants store a counted length of 14 + stream bytes.
++    # The extended form has two additional header bytes, not counted in
++    # the descriptor. It is accepted only when the complete chunk chain
++    # is exactly two bytes longer and the whole zlib stream verifies.
++    variants = [(14, ref.total)]
++    if len(data) == ref.total + 2:
++        variants.append((16, ref.total + 2))
++    verified = set()
++    for start, end in variants:
++        if end < start:
++            continue
++        try:
++            stream = zlib.decompressobj()
++            plain = stream.decompress(data[start:end], ref.usize + 1)
++            if (stream.eof and not stream.unused_data and not stream.unconsumed_tail
++                    and len(plain) == ref.usize):
++                verified.add(plain)
++        except zlib.error:
++            continue
++    return next(iter(verified)) if len(verified) == 1 else None
+ 
+ 
+ def recover_single_compressed(data, pages, c7, ref):
+--- a/tests/test_decoder_integrity.py
++++ b/tests/test_decoder_integrity.py
+@@ -58,6 +58,18 @@
+         self.assertFalse(s.resolve_long({1:make_chunk(corrupt)},ref,7)[1])
+         self.assertIsNone(s.checked_compressed(data,ref._replace(usize=1)))
+         self.assertIsNone(s.checked_compressed(data+b"junk",ref._replace(total=len(data)+4)))
++    def test_extended_16_byte_compressed_header(self):
++        plain=b"independent synthetic stream"*100
++        data=b"\x00"*16+zlib.compress(plain)
++        ref=longref(data,plain)._replace(total=len(data)-2)
++        # Multi-page chain, descriptor total excludes the two extra header bytes.
++        mid=len(data)//2
++        pages={1:make_chunk(struct.pack("<I",2)+data[:mid],flags=4,pn=1),
++               2:make_chunk(data[mid:],pn=2)}
++        self.assertEqual(s.resolve_long(pages,ref,7),(plain.decode(),True))
++        self.assertIsNone(s.checked_compressed(data[:-1]+bytes([data[-1]^1]),ref))
++        self.assertIsNone(s.checked_compressed(data+b"x",ref))
++        self.assertIsNone(s.checked_compressed(data,ref._replace(usize=ref.usize-1)))
+     def test_checked_recovery_only_unique(self):
+         plain=b"verified synthetic content"
+         data=b"\x00"*14+zlib.compress(plain)

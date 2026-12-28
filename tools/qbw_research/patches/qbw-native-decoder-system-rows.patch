@@ -1,0 +1,71 @@
+--- a/decoder/schema11.py
++++ b/decoder/schema11.py
+@@ -141,9 +141,9 @@
+ 
+ def read_text(r, o, width, *, extended_255=False):
+     b = r[o]
+-    if (width > 255 or (extended_255 and width == 255)) and b == 0xFF:
++    if (width > 255 or (extended_255 and 0 <= width <= 255)) and b == 0xFF:
+         n = int.from_bytes(r[o + 1:o + 3], "big")
+-        if width == 255 and n > width:
++        if width <= 255 and n > width:
+             raise ValueError("extended text exceeds declared width")
+         return decode_text(r[o + 3:o + 3 + n]), o + 3 + n
+     if width > 255 and b & 0x80:
+@@ -198,9 +198,9 @@
+     appended, issue #22 section 3).
+     """
+     result = _walk(row, cols)
+-    if result is None and any(c["domain"] in TEXT and c["width"] == 255 for c in cols):
+-        # A width-255 column can use FF + big-endian u16 even for a
+-        # shorter value. Prefer the established ordinary interpretation.
++    if result is None and any(c["domain"] in TEXT and 0 <= c["width"] <= 255 for c in cols):
++        # Width-128 and width-255 columns are observed using FF +
++        # big-endian u16. Prefer the established ordinary interpretation.
+         result = _walk(row, cols, extended_255=True, max_drop=0)
+     return result
+ 
+--- a/decoder/export11.py
++++ b/decoder/export11.py
+@@ -75,7 +75,11 @@
+     # and the current row, rather than hundreds of thousands of Python dicts.
+     by_table = {}
+     for p in pages.values():
+-        if p.owner >= 3 and schema.get(p.owner) and p.owner in names:
++        # Native allocation and long-value maps independently distinguish
++        # dedicated chunk pages (kinds 0x11..0x14) from table row pages.
++        # Keep all pages for chunk resolution but never interpret these
++        # chunk payloads as ordinary typed table rows.
++        if p.kind < 0x11 and p.owner >= 3 and schema.get(p.owner) and p.owner in names:
+             by_table.setdefault(p.owner, []).append(p)
+ 
+     def records(p, cols):
+--- a/tests/test_decoder_integrity.py
++++ b/tests/test_decoder_integrity.py
+@@ -45,6 +45,26 @@
+             self.assertEqual(s.walk(record,cols),{"a":"x"*n,"b":123})
+         record=row(b"\xff"+b"x"*255+struct.pack("<i",123))
+         self.assertEqual(s.walk(record,cols),{"a":"x"*255,"b":123})
++    def test_width_128_extended(self):
++        cols=[col("name",8,128),col("suffix",2,4)]
++        raw=row(b"\xff\x00\x80"+b"x"*128+struct.pack("<i",123))
++        self.assertEqual(s.walk(raw,cols),{"name":"x"*128,"suffix":123})
++        bad=row(b"\xff\x00\x81"+b"x"*129+struct.pack("<i",123))
++        self.assertIsNone(s.walk(bad,cols))
++    def test_dedicated_chunk_page_not_exported_as_row(self):
++        import export11,sqlite3,tempfile
++        # No descriptor references the old chunk, but it happens to look
++        # like an ordinary integer row. It must not enter the export.
++        normal=make_chunk(struct.pack("<i",42),pn=1)
++        normal.kind=3
++        chunk=make_chunk(struct.pack("<i",43),pn=2)
++        cols=[col("value",2,4)]
++        with tempfile.TemporaryDirectory() as tmp:
++            out=str(Path(tmp)/"test.sqlite")
++            with patch.object(export11,"iter_pages",return_value=iter([normal,chunk])),patch.object(export11,"load_names",return_value={3:"test_rows"}),patch.object(export11,"load_schema",return_value={3:cols}):
++                export11.export(b"",{},out)
++            with sqlite3.connect(out) as db:
++                self.assertEqual(db.execute("select value from test_rows").fetchall(),[(42,)])
+     def test_extended_rejects_out_of_width(self):
+         cols=[col("a",9,255),col("b",2,4)]
+         record=row(b"\xff\x01\x00"+b"x"*256+struct.pack("<i",123))

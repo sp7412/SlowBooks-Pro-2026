@@ -151,7 +151,9 @@ const IIFPage = {
                     </div>
                     <div id="qbcsv-import-result" style="margin-top:12px;"></div>
                 </div>
-            </div>`;
+            </div>
+            ${typeof App !== 'undefined' && App.qbwPreview && App.isAdmin() && !App.inCopy
+                ? QBWPreview.panel() : ''}`;
     },
 
     // What an import says when it's done (#197). One that came back with
@@ -1125,5 +1127,190 @@ const IIFPage = {
         // result takes focus, so the next Tab goes on from it and not from
         // the top of the page (PM1-2, 2.33.3 gate).
         $('#iif-result-title')?.focus();
+    },
+};
+
+// Experimental, local-only. Never pass a file to the import handlers or
+// turn claims in a browser-supplied report into permission to post.
+const QBWPreview = {
+    panel() {
+        return `<section class="iif-section" data-admin id="qbw-preview" style="margin-top:12px">
+            <h3>QBW research preview</h3>
+            <p>Use a disposable synthetic company only. Files stay on this device.
+                QuickBooks compatibility is unverified. Posting and native export are disabled.</p>
+            <p><label>Company file (up to 64 MiB)
+                <input type="file" id="qbw-file" accept=".qbw" onchange="QBWPreview.inspect(this)">
+            </label></p>
+            <p id="qbw-header" role="status"></p>
+            <label>Optional offline staging report (.json, up to 8 KiB)
+                <input type="file" id="qbw-report" accept=".json" disabled onchange="QBWPreview.attach(this)">
+            </label>
+            <p id="qbw-stage" role="status">No records checked. The offline decoder and generator are required for staging.</p>
+            <h4>Export readiness</h4>
+            <p>Books Check reviews the open SlowBooks company only. It does not compare the company with the selected file.</p>
+            <button type="button" class="btn btn-secondary" onclick="QBWPreview.check(this)">Run Books Check</button>
+            <p id="qbw-books" role="status"></p>
+            <button type="button" class="btn btn-secondary" id="qbw-save" onclick="QBWPreview.save(this)">Download preview report</button>
+        </section>`;
+    },
+
+    // These are observations about page zero only. Never infer the product
+    // edition, company name, records or authenticity from it.
+    header(bytes, size) {
+        const pages = size / 4096;
+        const text = new TextDecoder('latin1').decode(bytes);
+        let tag;
+        try { tag = JSON.parse(text.slice(1024, 2048).split('\0')[0]); } catch { /* untagged */ }
+        if (['qbsynth-qbw', 'qbsynth-discovery'].includes(tag?.format)) {
+            return { status: 'Tagged research container. Native preview unavailable.' };
+        }
+        const view = new DataView(bytes);
+        // Little-endian bytes of the observed SA11 signature (0xda7aba5e).
+        const signature = [0x5e, 0xba, 0x7a, 0xda];
+        if (!text.includes('Sybase Inc., Copyright (c)20') ||
+            view.getUint32(16, true) !== 3 || signature.some((byte, i) => view.getUint8(20 + i) !== byte)) {
+            return { status: 'Unrecognized database header.' };
+        }
+        if (view.getUint32(28, true) !== pages) return { status: 'Page count mismatch.' };
+        const versions = text.matchAll(/Sybase Inc\., Copyright \(c\)\d{4}\s+(\d+)\.\d+/g);
+        let versionSeen = false;
+        for (const match of versions) {
+            versionSeen = true;
+            if (Number(match[1]) !== 11) return { status: 'Unsupported engine version.' };
+        }
+        const words = [view.getUint16(24, true), view.getUint16(26, true)];
+        const status = versionSeen ? 'SQL Anywhere 11 candidate. Header only.'
+            : 'SQL Anywhere fingerprint. Engine version unknown.';
+        return { status, pages, words, versionSeen };
+    },
+
+    // Header, staging and Books Check can finish independently.
+    busy(root, label, pending) {
+        label.setAttribute('aria-busy', String(pending));
+        root.querySelector('#qbw-save').disabled = !!root.querySelector('[aria-busy="true"]');
+    },
+
+    async inspect(input) {
+        const root = input.closest('section');
+        const file = input.files[0];
+        const attachment = root.querySelector('#qbw-report');
+        attachment.value = '';
+        attachment.disabled = true;
+        root.headerResult = root.stageResult = null;
+        const stage = root.querySelector('#qbw-stage');
+        stage.textContent = 'No records checked. Select a matching offline report to review staging counts.';
+        this.busy(root, stage, false);
+        const label = root.querySelector('#qbw-header');
+        if (!file || !/\.qbw$/i.test(file.name) || file.size < 4096 ||
+            file.size % 4096 || file.size > 64 * 1024 * 1024) {
+            label.textContent = 'Choose a .qbw file with complete 4 KiB pages, up to 64 MiB.';
+            this.busy(root, label, false);
+            return;
+        }
+        this.busy(root, label, true);
+        label.textContent = 'Reading header…';
+        try {
+            const h = this.header(await file.slice(0, 4096).arrayBuffer(), file.size);
+            if (input.files[0] !== file) return;
+            root.headerResult = h;
+            label.textContent = h.status;
+            if (h.pages) {
+                label.textContent += ` ${h.pages} pages. Version words ${h.words.join(', ')}.`;
+                if (!h.versionSeen) return;
+                if (window.crypto?.subtle) attachment.disabled = false;
+                else label.textContent += ' Report matching requires HTTPS or localhost.';
+            }
+        } catch {
+            if (input.files[0] === file) label.textContent = 'Cannot read this file.';
+        } finally {
+            if (input.files[0] === file) this.busy(root, label, false);
+        }
+    },
+
+    async attach(input) {
+        const root = input.closest('section');
+        const company = root.querySelector('#qbw-file');
+        const file = company.files[0], report = input.files[0];
+        const current = () => company.files[0] === file && input.files[0] === report;
+        const label = root.querySelector('#qbw-stage');
+        root.stageResult = null;
+        this.busy(root, label, true);
+        try {
+            if (!report || report.size > 8192) {
+                label.textContent = report ? 'Choose a report up to 8 KiB. No records checked.'
+                    : 'No report selected. No records checked.';
+                return;
+            }
+            label.textContent = 'Matching report…';
+            if (!root.headerResult?.versionSeen) throw Error();
+            const data = JSON.parse(await report.text());
+            const fields = ['tables', 'records', 'accounts', 'journals', 'posting_lines',
+                'application_links', 'unmapped_records'];
+            if (data.format !== 'slowbooks-synthetic-preview-v1' || data.postable !== false ||
+                data.native_compatible !== false || data.record_multiset_match !== true ||
+                fields.some(k => !Number.isSafeInteger(data[k]) || data[k] < 0) ||
+                !data.tables || data.unmapped_records > data.records ||
+                data.application_links > data.unmapped_records ||
+                data.journals > data.posting_lines ||
+                (data.posting_lines > 0 && (!data.accounts || !data.journals)) ||
+                data.accounts * 2 + data.journals + data.posting_lines + data.unmapped_records !== data.records) throw Error();
+            const bytes = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+            const hex = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+            if (hex !== data.sha256) throw Error();
+            if (!current()) return;
+            root.stageResult = Object.fromEntries(fields.map(k => [k, data[k]]));
+            label.textContent = `Unverified local report for these bytes. The report claims a match for ${data.records} records across ${data.tables} tables. `
+                + `Reported counts include ${data.accounts} accounts, ${data.journals} journals and ${data.posting_lines} posting lines. The browser cannot verify journal balances. `
+                + `${data.unmapped_records} records still need mapping, including ${data.application_links} application links. No destination duplicates checked.`;
+        } catch {
+            if (current()) label.textContent = 'Invalid or mismatched report. No records checked.';
+        } finally {
+            if (current()) this.busy(root, label, false);
+        }
+    },
+
+    async check(button) {
+        const root = button.closest('section');
+        const label = root.querySelector('#qbw-books');
+        button.disabled = true;
+        root.checkResult = null;
+        this.busy(root, label, true);
+        label.textContent = 'Checking current books…';
+        try {
+            const data = await API.get('/reports/books-check');
+            const counts = { pass: 0, difference: 0, not_checked: 0 };
+            if (!data.rows?.length || data.basis !== 'accrual' || !/^\d{4}-\d{2}-\d{2}$/.test(data.as_of)) throw Error();
+            for (const row of data.rows) {
+                if (!Object.hasOwn(counts, row.status)) throw Error();
+                counts[row.status]++;
+            }
+            root.checkResult = { as_of: data.as_of, basis: data.basis, ...counts };
+            label.textContent = `Accrual through ${data.as_of}. ${counts.pass} passed, ${counts.difference} need review, ${counts.not_checked} unchecked. See Reports → Books Check for details.`;
+        } catch {
+            label.textContent = 'Books Check unavailable. No export authorized.';
+        } finally {
+            button.disabled = false;
+            this.busy(root, label, false);
+        }
+    },
+
+    async save(button) {
+        const root = button.closest('section');
+        const report = {
+            format: 'slowbooks-qbw-readiness-v1',
+            header: root.headerResult || null,
+            unverified_local_staging: root.stageResult || null,
+            slowbooks_books_check: root.checkResult || null,
+            destination_duplicates_checked: false,
+            postable: false, native_export: false, quickbooks_verified: false,
+        };
+        const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+        const filename = 'QBW-preview.json';
+        if (await window.SlowbooksDesktop?.saveFile(blob, filename)) return;
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
     },
 };

@@ -1,0 +1,758 @@
+diff --git a/CHANGES.md b/CHANGES.md
+index 161440d..57c345a 100644
+--- a/CHANGES.md
++++ b/CHANGES.md
+@@ -106,3 +106,15 @@ All new tests are in `tests/test_fixes_v3.py`. Each bug's test fails on the base
+ | with `QBW_DECODER_DIR=/workspace/qbw-test/decoder-fix/scripts` | 206 passed | 209 passed | 228 passed |
+ 
+ Generated company files are unchanged: the 7-year default file and the 2014 file, both with seed 3, are byte-identical to the t42 output.
++
++## SA11-shaped discovery fixtures (experimental)
++- Added a source-free fixture writer and profile-aware reference reader.
++- Fresh randomized owner identifiers, table/column self-catalogs, fragmented
++  allocation, sparse table and extension map streams, varied regional free
++  map geometry, stale row pages and linked long-text extension pages.
++- Added variable additive fill, parity and rotation cutoff with synthetic C7
++  correction vectors. The new fixture header contains no identifying
++  synthetic marker, profile or seed; use external provenance and SHA-256.
++  Existing synthetic v1 containers keep their original tagged header.
++- No native-application compatibility or blind C7 discovery is claimed.
++  See README for usage, limits and optional native research decoder tests.
+diff --git a/README.md b/README.md
+index 4b311c5..0789567 100644
+--- a/README.md
++++ b/README.md
+@@ -98,3 +98,55 @@ spaces, URI punctuation or percent signs are interpreted literally.
+ * Paydays are Fridays: `pay_period_days` must be 7, 14, 21 or 28. Years after 9990 are rejected.
+ * Generated parties fall back to distinct "Name N" labels when the normal name pool is exhausted.
+   Job names ("Job 1") still repeat across customers, as intended.
++
++### Source-free SA11-shaped discovery fixtures (research only)
++
++The experimental discovery writer builds a fresh SA11-shaped page store from
++a supported qbsynth SQLite snapshot, without copying any original company file:
++
++```sh
++python -m qbsynth.qbw.discovery_writer generated.sqlite research-fixture.qbw \
++    --seed 17 --metadata research-fixture.json --calibration research-c7.json
++```
++
++Choose a **new research-only destination**; the command refuses to overwrite
++an existing file. Keep the external metadata with the generated file. It
++contains its SHA-256, profile, counts and explicit synthetic provenance.
++The file header is intentionally free of generator markers and seeds, so the
++candidate reader must discover its layout from the file rather than identify
++a tagged fixture. An SA11-shaped header is not proof of real-file provenance.
++**Never open this research fixture in QuickBooks or use it as a company backup.**
++The writer does not construct all genuine engine metadata or indexes; it
++has not been verified by a genuine QuickBooks installation. Do not confuse it
++with native QuickBooks export. The original, explicitly marked qbsynth v1
++container and its reader/writer remain unchanged.
++
++For each seed the writer generates fresh catalog owner IDs, fragmented physical
++allocation, self-identifying table and column catalogs, sparse allocation and
++extension bitmaps, nested free-space map planes, and stale row-shaped free pages.
++It varies regional map spacing, bitmap offset/base/bit order, parity phase,
++rotation threshold, additive fill and synthetic sector-seven correction.
++Long text beyond the in-row threshold is written in linked extension pages.
++It preserves duplicate records and NULLs, encodes only the supported qbsynth
++schema, and refuses unsupported inputs. The fixture writer is bounded to
++32,768 pages, currently holds the planned rows and pages in memory, and
++verifies its output through an independent profile-aware reference reader
++before publication. Use non-sensitive test data.
++
++Python API:
++```python
++from qbsynth.qbw.discovery_writer import (
++    DiscoveryProfile, write_discovery_qbw, read_discovery_qbw, calibration,
++)
++profile = DiscoveryProfile.from_seed(17)
++manifest = write_discovery_qbw("generated.sqlite", "research-fixture.qbw",
++                               profile=profile)
++rows = read_discovery_qbw("research-fixture.qbw", profile=profile,
++                          expected_sha256=manifest["sha256"])
++```
++
++The reference reader requires the external profile (and can verify the
++external SHA-256). The research decoder under test must not receive the
++profile or seed. The separately supplied synthetic C7 table is a correction
++oracle, not a layout hint; tests that use it do **not** prove blind recovery
++of C7 or genuine-file compatibility.
+diff --git a/qbsynth/qbw/discovery_writer.py b/qbsynth/qbw/discovery_writer.py
+new file mode 100644
+index 0000000..623e984
+--- /dev/null
++++ b/qbsynth/qbw/discovery_writer.py
+@@ -0,0 +1,557 @@
++"""Source-free *synthetic* SA11-shaped fixtures for discovery regression tests.
++
++These are NOT genuine QBW company files, and must never be submitted to
++QuickBooks. The reference verifier takes the explicit generator profile;
++the research decoder under test must discover layout from physical evidence.
++No private source or genuine page template is required.
++"""
++from __future__ import annotations
++
++from collections import defaultdict
++from dataclasses import dataclass, asdict
++import argparse
++import hashlib
++import json
++import math
++import os
++import random
++import struct
++
++from ..fileio import atomic_target, open_sqlite_readonly
++from . import container as c, layers as l, rows as r, schema as s
++
++FORMAT = "qbsynth-discovery"
++PAGE = l.PAGE
++MAGIC = 0xDA7ABA5E
++MAX_PAGES = 32768
++MAX_CHUNK = 3000
++FIXTURE_LABEL = "SYNTHETIC RESEARCH ONLY - NOT A QUICKBOOKS COMPANY FILE"
++
++
++@dataclass(frozen=True)
++class DiscoveryProfile:
++    seed: int
++    region_stride: int
++    bitmap_offset: int
++    base_delta: int
++    lsb_first: bool
++    phase_xor: int
++    flip_below: int
++    varied_c7: bool = True
++
++    def __post_init__(self):
++        if type(self.seed) is not int:
++            raise ValueError("seed must be an integer")
++        if not 32 <= self.region_stride <= 512 or self.region_stride % 8:
++            raise ValueError("fixture region stride must be a multiple of 8 in 32..512")
++        if not 20 <= self.bitmap_offset <= 128 or self.bitmap_offset % 4:
++            raise ValueError("fixture bitmap offset must be word-aligned in 20..128")
++        if self.base_delta not in (-1, 0) or self.phase_xor not in (0, 1):
++            raise ValueError("invalid orientation")
++        if not 16 <= self.flip_below <= 200:
++            raise ValueError("fixture rotation cutoff outside 16..200")
++
++    @classmethod
++    def from_seed(cls, seed: int):
++        rng = random.Random(seed)
++        return cls(seed, rng.choice((64, 96, 128, 160)),
++                   rng.choice((20, 28, 36, 44)), rng.choice((-1, 0)),
++                   bool(rng.randrange(2)), rng.randrange(2),
++                   rng.choice((25, 42, 61, 86)))
++
++    def phase(self, pn):
++        return (0 if pn & 1 else 1) ^ self.phase_xor
++
++    def rotation(self, r0, si, pn):
++        if not si:
++            return r0
++        pred = (r0 - 2*((si+self.phase(pn))//2)) % 512
++        return (pred+256) % 512 if pred < self.flip_below else pred
++
++
++class FixtureParams(l.Params):
++    def __init__(self, profile):
++        super().__init__(profile.seed)
++        self.profile = profile
++
++    def c7(self, r7):
++        if not self.profile.varied_c7:
++            return bytes(l.N7)
++        return super().c7(r7)
++
++    def r0(self, pn, attempt):
++        # Populate both branches of the rotation boundary densely; include
++        # far-away rotations too. There is no single fixed test boundary.
++        if (pn + attempt) % 4:
++            return self.profile.flip_below + self._rand("near", pn, attempt).randint(-3, 9)
++        return self._rand("far", pn, attempt).randint(120, 480)
++
++
++def _right(b, n):
++    return b[-n:] + b[:-n] if n else b
++
++
++def _left(b, n):
++    return b[n:] + b[:n]
++
++
++def _encode(logical, pn, params):
++    p = params.profile
++    for attempt in range(128):
++        r0 = params.r0(pn, attempt)
++        rotations = [p.rotation(r0, si, pn) for si in range(8)]
++        r7 = rotations[7]
++        if (496-r7) % 512 > 480:
++            continue
++        out = bytearray(b"".join(_right(logical[si*512:(si+1)*512], rotations[si])
++                                 for si in range(7)))
++        plain = l._unplace7(logical[0xE00:0xFF0], logical[0xFF0:], r7)
++        out.extend((v+params.d(pn)*cc)&255 for v,cc in zip(plain,params.c7(r7)))
++        out.extend(logical[0xFF0:])
++        physical = l._fill(bytes(out), pn, params, +1)
++        try:
++            if _decode(physical, pn, params) == logical:
++                return physical
++        except l.QbwFormatError:
++            pass
++    raise l.QbwFormatError("no unique page anchor for fixture")
++
++
++def _decode(physical, pn, params):
++    """Exact reference inverse: uses the independently supplied fixture profile."""
++    raw = l._fill(physical, pn, params, -1)
++    sec = raw[:512]
++    ring = sec+sec[:3]
++    marker = 2 if raw[0xFF2]&0xBF == 9 else 4
++    candidates = [i for i in range(512)
++                  if ring[i:i+4] == pn.to_bytes(4,"little") and sec[(i+16)%512]==marker]
++    if len(candidates)!=1:
++        raise l.QbwFormatError("ambiguous reference anchor")
++    r0=candidates[0]
++    p=params.profile
++    rotations=[p.rotation(r0,si,pn) for si in range(8)]
++    r7=rotations[7]
++    if (496-r7)%512>480:
++        raise l.QbwFormatError("unsupported reference rotation")
++    plain=bytes((x-params.d(pn)*cc)&255 for x,cc in zip(raw[0xE00:0xFF0],params.c7(r7)))
++    return (b"".join(_left(raw[si*512:(si+1)*512],rotations[si]) for si in range(7))
++            + l._place7(plain,raw[0xFF0:],r7)+raw[0xFF0:])
++
++
++def calibration(profile):
++    """Independent optional C7 test oracle; contains no real-file calibration."""
++    params=FixtureParams(profile)
++    return {i:list(params.c7(i)) for i in range(512)}
++
++
++def _bitmap(cap, pages):
++    """Independent sparse bitmap writer: literal runs plus zero-word skips."""
++    masks={}
++    for pn in pages:
++        if not 0 < pn < cap:
++            raise l.QbwFormatError("page claim outside fixture")
++        i,b=divmod(pn,32);masks[i]=masks.get(i,0)|(1<<b)
++    result=bytearray(struct.pack("<I",cap));pos=0
++    keys=sorted(masks);j=0
++    while j<len(keys):
++        first=keys[j];end=j+1
++        while end<len(keys) and end-j<63 and keys[end]==keys[end-1]+1:
++            end+=1
++        result.extend(struct.pack("<I",((first-pos)<<7)|(end-j)))
++        for i in keys[j:end]:result.extend(struct.pack("<I",masks[i]))
++        pos=keys[end-1]+1;j=end
++    n=math.ceil(cap/32)
++    if n>pos:
++        result.extend(struct.pack("<I",(n-pos)<<7))
++    return bytes(result)
++
++
++def _unbitmap(raw):
++    """Reference decoder accepts precisely the fixture's literal/zero format."""
++    if len(raw)<4 or len(raw)%4:
++        raise l.QbwFormatError("malformed fixture bitmap")
++    cap=struct.unpack_from("<I",raw)[0]; words=(cap+31)//32
++    if not 1<=cap<=MAX_PAGES:
++        raise l.QbwFormatError("invalid fixture bitmap capacity")
++    pos,offset=0,4;pages=set()
++    while offset<len(raw):
++        ctl=struct.unpack_from("<I",raw,offset)[0];offset+=4
++        skip,num=ctl>>7,ctl&63
++        if ctl&64 or not skip+num or pos+skip+num>words or offset+num*4>len(raw):
++            raise l.QbwFormatError("invalid fixture bitmap run")
++        pos+=skip
++        for _ in range(num):
++            mask=struct.unpack_from("<I",raw,offset)[0];offset+=4
++            pages.update(pos*32+i for i in range(32) if mask>>i&1)
++            pos+=1
++    if pos!=words or any(not 0<p<cap for p in pages):
++        raise l.QbwFormatError("incomplete/out of range fixture bitmap")
++    return cap,pages
++
++
++def _binary(raw):
++    return bytes([len(raw)])+raw if len(raw)<128 else b"\xff"+struct.pack(">H",len(raw))+raw
++
++
++def _read_binary(raw, at):
++    if at>=len(raw): raise l.QbwFormatError("missing binary map")
++    size=raw[at];at+=1
++    if size==255:
++        if at+2>len(raw): raise l.QbwFormatError("short binary length")
++        size=struct.unpack_from(">H",raw,at)[0];at+=2
++    elif size>=128:
++        raise l.QbwFormatError("unsupported fixture binary descriptor")
++    if at+size>len(raw): raise l.QbwFormatError("short binary map")
++    return raw[at:at+size], at+size
++
++
++# One nullable bitmap byte, 4+4+42 fixed-value bytes, name length at 54.
++# These artificial padding fields deliberately describe only our fixture.
++TABLE_COLS=(s.Column("table_id",2,4,nullable=False),s.Column("count",2,4,nullable=False),
++            *(s.Column(f"layout_field_{i}",2,4,nullable=False) for i in range(10)),
++            s.Column("layout_flags_a",19,1,nullable=False),s.Column("layout_flags_b",19,1,nullable=False),
++            s.Column("table_name",7,255,nullable=False),
++            s.Column("tab_page_list",31,32767),s.Column("ext_page_list",31,32767))
++COLUMN_COLS=(s.Column("table_id",2,4),s.Column("column_id",2,4,nullable=False),
++             s.Column("domain_id",1,2,nullable=False),s.Column("nullable",7,1,nullable=False),
++             s.Column("width",2,4,nullable=False),s.Column("scale",1,2,nullable=False),
++             s.Column("object_id",20,8,nullable=False),s.Column("max_identity",20,8,nullable=False),
++             s.Column("column_name",7,255,nullable=False))
++
++
++def _row(body, flags=0):
++    return struct.pack("<HB",len(body)+3,flags)+body
++
++
++def _table_row(tid,name,count,cap,ordinary,extension):
++    raw=name.encode("ascii")
++    return _row(b"\xc0"+struct.pack("<II",tid,count)+bytes(42)+bytes([len(raw)])+raw
++                +_binary(_bitmap(cap,ordinary))+_binary(_bitmap(cap,extension)))
++
++
++def _parse_table_row(raw,cap):
++    if len(raw)<56 or raw[3]!=192:
++        raise l.QbwFormatError("invalid self-catalog record")
++    tid,count=struct.unpack_from("<II",raw,4)
++    n=raw[54];name=raw[55:55+n].decode("ascii")
++    a,at=_read_binary(raw,55+n); b,at=_read_binary(raw,at)
++    ac,ordinary=_unbitmap(a);bc,extension=_unbitmap(b)
++    if ac!=cap or bc!=cap or at!=len(raw) or not c.NAME_RE.fullmatch(name) or ordinary&extension:
++        raise l.QbwFormatError("invalid self-catalog map")
++    return tid,name,count,ordinary,extension
++
++
++def _logical(pn,owner,rows,kind,typ):
++    page=bytearray(c.build_logical(pn,owner,rows))
++    page[17]=kind;page[0xFF2]=typ
++    return bytes(page)
++
++
++def _read_logical(page,pn):
++    # The historical synthetic reader allows only trailer type 5. Here the
++    # page kind and validated row structure, not a canonical trailer, matter.
++    adjusted=bytearray(page);adjusted[0xFF2]=l.ROW_PAGE_TRAILER_TYPE
++    return c.parse_logical(bytes(adjusted),pn)
++
++
++def _map_page(pn,profile,free,kind_by_page):
++    result=bytearray(PAGE);struct.pack_into("<I",result,0,pn);result[16]=2;result[0xFF2]=9
++    width=profile.region_stride//8;base=pn+profile.base_delta
++    for plane,indices in enumerate([free]+[{i for i,k in kind_by_page.items() if k&15<level}
++                                          for level in range(1,5)]):
++        for i in indices:
++            rel=i-base
++            if 0<=rel<profile.region_stride:
++                off,bit=divmod(rel,8)
++                result[profile.bitmap_offset+plane*width+off] |= (1<<(bit if profile.lsb_first else 7-bit))
++    return bytes(result)
++
++
++def _parse_map(page,profile,pn,plane):
++    base=pn+profile.base_delta; width=profile.region_stride//8
++    off=profile.bitmap_offset+plane*width
++    return {base+8*j+(k if profile.lsb_first else 7-k)
++            for j,b in enumerate(page[off:off+width]) for k in range(8) if b>>k&1}
++
++
++def _long_payload(col,value,threshold):
++    if value is None or col.domain!=s.DOM_TEXT or col.width<=255:
++        return None
++    raw=r.enc_text(value,col.width)
++    payload=raw[3:] if raw[0]==255 else raw[1:]
++    return payload if len(payload)>threshold else None
++
++
++def _record(cols,values,pointers):
++    bitmap=bytearray((sum(x.nullable for x in cols)+7)//8);body=bytearray();bit=0
++    for i,(col,value) in enumerate(zip(cols,values,strict=True)):
++        if col.nullable:
++            if value is not None:bitmap[bit//8]|=128>>(bit%8)
++            bit+=1
++        if value is not None:
++            if i in pointers:
++                pn,total=pointers[i]
++                body.extend(b"\x80"+struct.pack("<BIIHH",0,total,pn,0,0))
++            else:body.extend(r.enc_value(col,value))
++    raw=_row(bytes(bitmap)+body)
++    if len(raw)<9:
++        raw=struct.pack("<H",9)+raw[2:]+bytes(9-len(raw))
++    return raw
++
++
++def _read_record(cols,record,pages,owner,ext_set):
++    if len(record)<3 or int.from_bytes(record[:2],"little")!=len(record):
++        raise l.QbwFormatError("invalid reference row")
++    n=(sum(x.nullable for x in cols)+7)//8;offset=3+n;bit=0
++    values=[]
++    for col in cols:
++        if col.nullable:
++            present=record[3+bit//8]&(128>>(bit%8));bit+=1
++            if not present:values.append(None);continue
++        if col.domain==s.DOM_TEXT and col.width>255 and record[offset]==128:
++            marker,total,pn,unknown,slot=struct.unpack_from("<BIIHH",record,offset+1);offset+=14
++            seen=set();out=bytearray()
++            if marker or unknown or slot or total>65535:raise l.QbwFormatError("invalid long pointer")
++            while pn:
++                if pn not in ext_set or pn in seen or pn not in pages:raise l.QbwFormatError("bad long chain")
++                seen.add(pn)
++                tid,rows,_kind=pages[pn]
++                if tid!=owner or len(rows)!=1:raise l.QbwFormatError("bad long owner")
++                raw=rows[0];continuation=raw[2]&4
++                pn=int.from_bytes(raw[3:7],"little") if continuation else 0
++                out.extend(raw[7:] if continuation else raw[3:])
++                if len(out)>total:raise l.QbwFormatError("long overrun")
++            if len(out)!=total:raise l.QbwFormatError("long underrun")
++            val,end=r.dec_text(_binary(bytes(out)),0,col.width)
++            if end!=len(_binary(bytes(out))):raise l.QbwFormatError("long decode mismatch")
++            values.append(val)
++        else:
++            val,offset=r.dec_value(col,record,offset);values.append(val)
++    if offset!=len(record) and not(len(record)==9 and not any(record[offset:])):
++        raise l.QbwFormatError("trailing reference row bytes")
++    return values
++
++
++def _batch(records):
++    out=[];group=[];size=0
++    for i,raw in enumerate(records):
++        if len(raw)>c.MAX_ROW:raise l.QbwFormatError("record does not fit after long-value extraction")
++        if group and 28+2*(len(group)+1)+size+len(raw)>c.ROW_END:
++            out.append(group);group=[];size=0
++        group.append(i);size+=len(raw)
++    if group:out.append(group)
++    return out
++
++
++def _header(n,profile):
++    # Discovery must not be aided by a synthetic magic/label, a seed,
++    # custom checksum, or generator-specific geometry in page zero.
++    # All provenance is returned EXTERNALLY, never used by the SA11 reader.
++    head=bytearray(PAGE)
++    struct.pack_into("<IIHHI",head,0x10,3,MAGIC,201+profile.seed%5,12+profile.seed%4,n)
++    fingerprint=b"Sybase Inc., Copyright (c)2011 11.0.1"
++    at=0x200+(profile.seed%64)
++    head[at:at+len(fingerprint)]=fingerprint
++    return bytes(head)
++
++
++def _check_header(head,n):
++    if (struct.unpack_from("<II",head,0x10)!=(3,MAGIC)
++            or struct.unpack_from("<I",head,0x1C)[0]!=n
++            or b"Sybase Inc., Copyright (c)2011 11.0.1" not in head):
++        raise l.QbwFormatError("invalid discovery fixture header")
++
++
++def write_discovery_qbw(sqlite_path,out_path,*,profile=None,seed=1,long_threshold=2048):
++    """Create a NEW explicitly synthetic research fixture from a SQLite snapshot.
++
++    No overwrite, no private source template. Returns public synthetic
++    parameters separately from the file (for the oracle, not the reader).
++    """
++    profile=profile or DiscoveryProfile.from_seed(seed)
++    if not str(out_path).lower().endswith(".qbw") or os.path.lexists(out_path):
++        raise l.QbwFormatError("fixture destination must be a new .qbw file")
++    if not 128<=long_threshold<=3000:raise ValueError("invalid long threshold")
++    db=open_sqlite_readonly(sqlite_path)
++    rng=random.Random(profile.seed ^ 0xD15C0)
++    try:
++        db.execute("BEGIN")
++        names=[name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
++               if name!="_export_report" and not name.startswith("sqlite_")]
++        if not names or len(names)>2000:raise l.QbwFormatError("unsupported table inventory")
++        if any(not c.NAME_RE.fullmatch(x) or len(x)>255 or x.upper().startswith("ISYS") for x in names):
++            raise l.QbwFormatError("unsupported/reserved table name")
++        identifiers=rng.sample(range(11,900000),len(names)+2)
++        ids=dict(zip(["ISYSTAB","ISYSTABCOL"]+names,identifiers))
++        columns={"ISYSTAB":TABLE_COLS,"ISYSTABCOL":COLUMN_COLS}
++        rows={};longs={};batches={}
++        for name in names:
++            columns[name]=[s.classify(info[1]) for info in db.execute(f'PRAGMA table_info("{name}")')]
++            if not columns[name] or any(not c.NAME_RE.fullmatch(x.name) or len(x.name)>255 for x in columns[name]):
++                raise l.QbwFormatError("unsupported column inventory")
++            rows[name]=db.execute(f'SELECT * FROM "{name}"').fetchall()
++            placeholder=[]
++            for ri,values in enumerate(rows[name]):
++                pointers={}
++                for ci,(col,val) in enumerate(zip(columns[name],values,strict=True)):
++                    payload=_long_payload(col,val,long_threshold)
++                    if payload is not None:
++                        longs[name,ri,ci]=payload;pointers[ci]=(1,len(payload))
++                placeholder.append(_record(columns[name],values,pointers))
++            batches[name]=_batch(placeholder)
++        col_records=[];obj=1
++        for name in ["ISYSTAB","ISYSTABCOL"]+names:
++            for idx,col in enumerate(columns[name],1):
++                col_records.append(c.isystabcol_row(ids[name],idx,col,obj));obj+=1
++        column_batches=_batch(col_records)
++        chunks={key:math.ceil(len(payload)/MAX_CHUNK) for key,payload in longs.items()}
++        required=len(ids)+len(column_batches)+sum(map(len,batches.values()))+sum(chunks.values())
++        stride=profile.region_stride
++        regions=max(2,math.ceil((required+20)/(stride-1)))
++        n=regions*stride
++        if n>MAX_PAGES:raise l.QbwFormatError("fixture exceeds page budget")
++        map_pages=set(range(1,n,stride))
++        available=[p for p in range(1,n) if p not in map_pages];rng.shuffle(available)
++        def take(k):
++            if k>len(available):raise l.QbwFormatError("fixture allocation exhausted")
++            result=sorted(available[:k]);del available[:k];return result
++        ordinary={"ISYSTAB":take(len(ids)),"ISYSTABCOL":take(len(column_batches))}
++        ordinary.update((name,take(len(batches[name]))) for name in names)
++        chunk_pages={key:take(k) for key,k in chunks.items()}
++        record_pointers=defaultdict(dict)
++        for (name,ri,ci),pages in chunk_pages.items():
++            record_pointers[name,ri][ci]=(pages[0],len(longs[name,ri,ci]))
++        extension={name:sorted(p for (nm,*_),pages in chunk_pages.items() if nm==name for p in pages)
++                   for name in ids}
++        free=set(available)
++        logical={};kind_by_page={}
++        def emit(pn,name,records,*,kind=None,free_page=False):
++            k=rng.randrange(4) if kind is None else kind
++            typ=5 if k>=17 or free_page else rng.choice((5,5,7,6))
++            logical[pn]=_logical(pn,ids[name],records,k,typ)
++            if not free_page:kind_by_page[pn]=k
++        counts={"ISYSTAB":len(ids),"ISYSTABCOL":len(col_records),**{k:len(v) for k,v in rows.items()}}
++        for pn,name in zip(ordinary["ISYSTAB"],ids,strict=True):
++            rec=_table_row(ids[name],name,counts[name],n,ordinary[name],extension[name])
++            emit(pn,"ISYSTAB",[rec])
++        for pn,batch in zip(ordinary["ISYSTABCOL"],column_batches,strict=True):
++            emit(pn,"ISYSTABCOL",[col_records[i] for i in batch])
++        for name in names:
++            for pn,batch in zip(ordinary[name],batches[name],strict=True):
++                records=[]
++                for ri in batch:
++                    pointers=record_pointers.get((name,ri),{})
++                    records.append(_record(columns[name],rows[name][ri],pointers))
++                emit(pn,name,records)
++        for key,pages in chunk_pages.items():
++            name=key[0];payload=longs[key]
++            for i,pn in enumerate(pages):
++                part=payload[i*MAX_CHUNK:(i+1)*MAX_CHUNK]
++                more=i+1<len(pages);body=(struct.pack("<I",pages[i+1]) if more else b"")+part
++                emit(pn,name,[_row(body,4 if more else 0)],kind=17)
++        # Stale row-shaped free pages are deliberate hostile fixture cases.
++        # Enough varied row lengths cross sectors to evidence both rotations.
++        for pn in sorted(free):
++            stale=[]
++            for i in range(22):
++                size=75+(i*31+pn*13)%112
++                stale.append(_row(bytes([65+(i%26)])*size))
++            emit(pn,names[pn%len(names)],stale,free_page=True)
++        for pn in map_pages:logical[pn]=_map_page(pn,profile,free,kind_by_page)
++        if set(logical)!=set(range(1,n)):raise l.QbwFormatError("fixture inventory mismatch")
++        params=FixtureParams(profile);header=_header(n,profile);digest=hashlib.sha256(header)
++        with atomic_target(str(out_path)) as temp:
++            with open(temp,"wb") as f:
++                f.write(header)
++                for pn in range(1,n):
++                    page=_encode(logical[pn],pn,params);f.write(page);digest.update(page)
++            decoded=read_discovery_qbw(temp,profile=profile,expected_sha256=digest.hexdigest())
++            # Compare against independently normalized SQLite row values.
++            for name in names:
++                expected=[r.decode_row(columns[name],r.encode_row(columns[name],values)) for values in rows[name]]
++                if decoded[name]!=expected:raise l.QbwFormatError("fixture reference row mismatch")
++        return {"format":FORMAT,"note":FIXTURE_LABEL,"sha256":digest.hexdigest(),"profile":asdict(profile),"pages":n,"tables":len(names),
++                "rows":sum(map(len,rows.values())),"free_pages":len(free),
++                "regional_maps":len(map_pages),"long_pages":sum(chunks.values()),
++                "long_values":len(longs),"reference_verified":True}
++    finally:db.close()
++
++
++def read_discovery_qbw(path,*,profile,expected_sha256=None):
++    """Independent profile-aware fixture oracle, never a genuine QBW reader."""
++    with open(path,"rb") as source:
++        data=source.read(MAX_PAGES*PAGE+1)
++    if len(data)%PAGE or not PAGE<=len(data)<=MAX_PAGES*PAGE:raise l.QbwFormatError("invalid fixture size")
++    n=len(data)//PAGE;_check_header(data[:PAGE],n)
++    if expected_sha256 is not None and hashlib.sha256(data).hexdigest()!=expected_sha256:
++        raise l.QbwFormatError("external fixture checksum mismatch")
++    params=FixtureParams(profile);pages={};maps={};planes=[set() for _ in range(5)]
++    for pn in range(1,n):
++        page=_decode(data[pn*PAGE:(pn+1)*PAGE],pn,params)
++        if page[16]==2:
++            maps[pn]=page
++            for k in range(5):planes[k].update(_parse_map(page,profile,pn,k))
++        else:
++            owner,rows=_read_logical(page,pn);pages[pn]=(owner,rows,page[17])
++    if set(maps)!=set(range(1,n,profile.region_stride)) or planes[0]&set(maps) or not planes[0]<=pages.keys():
++        raise l.QbwFormatError("fixture free-map inventory mismatch")
++    live={pn:v for pn,v in pages.items() if pn not in planes[0]}
++    for k in range(1,5):
++        if planes[k]!={pn for pn,v in live.items() if v[2]&15<k}:raise l.QbwFormatError("fixture row category mismatch")
++    # Find the self-identifying record, not known owner constants.
++    by_owner=defaultdict(list)
++    for pn,(owner,rows,kind) in live.items():
++        if kind<17:by_owner[owner].extend((pn,rec) for rec in rows)
++    table_owner=None;table_info={}
++    for owner,records in by_owner.items():
++        try:
++            parsed=[_parse_table_row(rec,n) for _,rec in records]
++        except (ValueError,struct.error,IndexError):continue
++        if any(tid==owner and name=="ISYSTAB" for tid,name,*_ in parsed):
++            if table_owner is not None:raise l.QbwFormatError("ambiguous fixture catalog")
++            table_owner=owner;table_info={tid:(name,count,a,b) for tid,name,count,a,b in parsed}
++    if table_owner is None:raise l.QbwFormatError("missing fixture self catalog")
++    column_owners=[tid for tid,v in table_info.items() if v[0]=="ISYSTABCOL"]
++    if len(column_owners)!=1:raise l.QbwFormatError("missing fixture column catalog")
++    column_owner=column_owners[0]
++    columns=defaultdict(dict)
++    for _,rec in by_owner[column_owner]:
++        tid,cid,col=c.parse_isystabcol(rec)
++        if tid not in table_info or cid in columns[tid]:raise l.QbwFormatError("duplicate/orphan column")
++        columns[tid][cid]=col
++    claimed=set();result={}
++    for tid,(name,count,ordinary,extension) in table_info.items():
++        if (claimed&(ordinary|extension) or any(pn not in live or live[pn][0]!=tid for pn in ordinary|extension)
++                or ordinary!={pn for pn,v in live.items() if v[0]==tid and v[2]<17}
++                or extension!={pn for pn,v in live.items() if v[0]==tid and v[2]>=17}
++                or len(by_owner[tid])!=count):
++            raise l.QbwFormatError("fixture catalog ownership/count mismatch")
++        claimed.update(ordinary|extension)
++        if name in ("ISYSTAB","ISYSTABCOL"):continue
++        cols=[x for _,x in sorted(columns[tid].items())]
++        if not cols or set(columns[tid])!=set(range(1,len(cols)+1)):raise l.QbwFormatError("missing column schema")
++        result[name]=[_read_record(cols,rec,live,tid,extension) for _,rec in by_owner[tid]]
++    if claimed!=set(live):raise l.QbwFormatError("unclaimed live pages")
++    return result
++
++
++def main(argv=None):
++    ap=argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("sqlite");ap.add_argument("output");ap.add_argument("--seed",type=int,default=1)
++    ap.add_argument("--calibration",help="optional NEW JSON of synthetic C7 rows; never genuine calibration")
++    ap.add_argument("--metadata",help="optional NEW external provenance JSON (contains hash and fixture profile)")
++    args=ap.parse_args(argv);profile=DiscoveryProfile.from_seed(args.seed)
++    outputs=[args.output]+[x for x in (args.calibration,args.metadata) if x]
++    if len(set(map(os.path.abspath,outputs)))!=len(outputs) or any(os.path.lexists(x) for x in outputs):
++        ap.error("all destinations must be distinct and new")
++    summary=write_discovery_qbw(args.sqlite,args.output,profile=profile)
++    if args.calibration:
++        with atomic_target(args.calibration) as temp:
++            with open(temp,"w") as f:json.dump(calibration(profile),f)
++    if args.metadata:
++        with atomic_target(args.metadata) as temp:
++            with open(temp,"w") as f:json.dump(summary,f,sort_keys=True,indent=2)
++    print(json.dumps(summary,sort_keys=True))
++
++
++if __name__=="__main__":main()
+diff --git a/tests/test_discovery_writer.py b/tests/test_discovery_writer.py
+new file mode 100644
+index 0000000..846c14e
+--- /dev/null
++++ b/tests/test_discovery_writer.py
+@@ -0,0 +1,109 @@
++"""Source-free SA11-shaped synthetic writer and reference reader tests."""
++import json
++import os
++import sqlite3
++import sys
++
++import pytest
++
++from qbsynth.qbw.discovery_writer import (
++    DiscoveryProfile, FORMAT, FixtureParams, calibration, read_discovery_qbw,
++    write_discovery_qbw,
++)
++from qbsynth.qbw.layers import QbwFormatError
++
++PROFILES = [
++    DiscoveryProfile(17, 32, 44, -1, False, 1, 61),
++    DiscoveryProfile(28, 48, 20, 0, True, 0, 86),
++]
++
++
++@pytest.fixture(scope="module")
++def source(tmp_path_factory):
++    path=tmp_path_factory.mktemp("source-free")/"input.sqlite"
++    with sqlite3.connect(path) as db:
++        db.execute("CREATE TABLE example (sample_id,name,value,amount_amt)")
++        db.executemany("INSERT INTO example VALUES(?,?,?,?)", [
++            (1,"Café", "Long content! "*450,"34.70"),
++            (2,None,None,"-0.05"),
++            (3,"Other","short","0.00"),
++        ]+[(i,"Account "+str(i),"short", "4.25") for i in range(4,100)])
++        db.execute("CREATE TABLE empty (sample_id,name)")
++    return path
++
++
++@pytest.fixture(scope="module",params=PROFILES)
++def generated(source,request,tmp_path_factory):
++    profile=request.param
++    path=tmp_path_factory.mktemp("generated")/"fixture.qbw"
++    result=write_discovery_qbw(source,path,profile=profile)
++    return path,profile,result
++
++
++def test_source_free_reference_roundtrip(source,generated):
++    path,profile,result=generated
++    assert result["format"]==FORMAT and result["reference_verified"]
++    assert result["free_pages"]>20 and result["regional_maps"]>=2
++    assert result["long_values"]==1 and result["long_pages"]>=3
++    actual=read_discovery_qbw(path,profile=profile,expected_sha256=result["sha256"])
++    with sqlite3.connect(source) as db:
++        assert actual["example"]==[list(row) for row in db.execute("SELECT * FROM example")]
++    assert actual["empty"]==[]
++    # The file does not give the discovery reader the generator's seed or
++    # layout parameters. Those remain separate oracle inputs.
++    head=path.read_bytes()[:4096]
++    assert head[0x400:0x800]==bytes(1024)
++    assert b"SYNTHETIC" not in head and b"qbsynth" not in head
++    assert "NOT A QUICKBOOKS" in result["note"]
++
++
++def test_no_overwrite_and_wrong_profile_refused(source,generated):
++    path,profile,_=generated
++    before=path.read_bytes()
++    with pytest.raises(QbwFormatError):write_discovery_qbw(source,path,profile=profile)
++    assert path.read_bytes()==before
++    with pytest.raises(QbwFormatError):read_discovery_qbw(path,profile=DiscoveryProfile.from_seed(999))
++
++
++def test_checksum_damage_refused(generated,tmp_path):
++    path,profile,summary=generated
++    copy=tmp_path/"damaged.qbw";raw=bytearray(path.read_bytes());raw[-17]^=1;copy.write_bytes(raw)
++    with pytest.raises(QbwFormatError,match="checksum"):read_discovery_qbw(copy,profile=profile,expected_sha256=summary["sha256"])
++
++
++def test_discovery_reader_with_no_layout_or_seed(generated,source,tmp_path,monkeypatch):
++    directory=os.environ.get("QBW_DECODER_DIR")
++    if not directory or not os.path.isfile(os.path.join(directory,"discovery11.py")):
++        pytest.skip("discovery decoder not available")
++    monkeypatch.syspath_prepend(directory)
++    import discovery11,fill11,rowpage11 as rp,page11,schema11,dbspace11,export11
++    path,profile,summary=generated
++    raw=path.read_bytes()
++    assert discovery11.discover_header(raw)["family"]=="sa11-candidate"
++    k=fill11.find_k(raw);steps=fill11.find_steps(raw,k);fill11.repair_steps(raw,k,steps)
++    assert k==FixtureParams(profile).K
++    filled=fill11.decode(raw,k,steps)
++    rotation=rp.discover_rotation(filled)
++    assert rotation["phase_xor"]==profile.phase_xor
++    assert profile.flip_below in rotation["possible_flip_cutoffs"]
++    c7=calibration(profile)  # synthetic correction oracle ONLY, no layout hint
++    pages={p.pn:p for p in page11.iter_pages(filled,c7=c7)}
++    owner,cols,names,schemas=schema11.discover_catalogs(pages)
++    assert {owner,cols}.isdisjoint({1,2})
++    assert names[owner]=="ISYSTAB" and names[cols]=="ISYSTABCOL"
++    evidence=discovery11.catalog_evidence(pages,owner,names,schemas,len(raw)//4096)
++    assert evidence.complete_pairs==len(names)
++    alloc=dbspace11.discover_allocation(filled,pages,claims=evidence.claims,expected_free=evidence.expected_free)
++    assert (alloc.stride,alloc.offset,alloc.base_delta,alloc.lsb_first)==(
++        profile.region_stride,profile.bitmap_offset,profile.base_delta,profile.lsb_first
++    )
++    assert len(alloc.free_pages)==summary["free_pages"]
++    out=tmp_path/"decoded.sqlite";export11.export(filled,c7,str(out))
++    with sqlite3.connect(out) as db,sqlite3.connect(source) as orig:
++        got=db.execute("SELECT sample_id,name,value,amount_amt FROM example ORDER BY sample_id").fetchall()
++        expected=orig.execute("SELECT sample_id,name,value,amount_amt FROM example ORDER BY sample_id").fetchall()
++        from decimal import Decimal
++        # Legacy native reader normalizes zero as '0', a numeric-equivalent
++        # value, whereas qbsynth's reference always formats cents.
++        assert [(*v[:3],Decimal(v[3])) for v in got]==[(*v[:3],Decimal(v[3])) for v in expected]
++        assert db.execute("SELECT sum(failed),sum(long_incomplete) FROM _export_report").fetchone()==(0,0)
