@@ -144,3 +144,12 @@ PYTHONPATH=/path/to/qbw_synth:/path/to/qbw_tools/decoder python tools/qbw_resear
 The C7 file is a known synthetic correction oracle (not the seed or page-layout parameters). The calibration-free native reader still learns correction rows when adequate evidence exists and refuses unresolved calibration. The verification harness checks external provenance, complete normalized record multisets (including duplicates), column inventory, report coverage, source protection and accounting diagnostics. Unknown engine provenance is not a production import authorization.
 
 The new `native_row_writer.py` adds independent native-style typed row, long-value chain and regional allocation/row-page construction primitives; `native_dataset.py` resolves catalog owners and allocation geometry, used by the audit, preflight and unchanged-source replay. See the format/status docs for the verification matrix. Do not feed research-generated files into real books; native engine metadata, independently generated complete physical indexes, QuickBooks Open/Verify Data and actual SlowBooks posting/export integration remain outstanding. No merge.
+
+### Desktop interoperability lab
+
+- [Compare closed QBW and QBB company records after a restore or reopen](QUICKBOOKS_VALIDATION.md#closed-sa17-readback)
+- [Compare the native projection against five Desktop reports](DESKTOP_REPORTS.md)
+- [Check journal effects and optionally re-read a closed SDK export](SDK_EXPORT.md#optional-native-verification-before-publication)
+- [Validate a disposable SA11 candidate through licensed tools](SA11_VALIDATION.md)
+
+Public CI uses synthetic files and simulated SDK responses. These checks confer no QuickBooks compatibility or posting authorization.

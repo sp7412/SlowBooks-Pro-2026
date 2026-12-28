@@ -28,6 +28,7 @@ jobs:
             test_native_catalog_probe test_native_bitmap test_native_import_preview \
             test_native_replay_snapshot test_decoded_archive_restore test_qbw_research \
             test_quickbooks_validation test_sqlanywhere_lab test_validate_sa11 \
+            test_desktop_reports test_desktop_readback test_sdk_readback \
             test_qbb_import test_sa17_catalog test_sa17_preview test_migration_stage test_sdk_export
       - name: Check linked transactions across fiscal years
         working-directory: tools/qbw_research
@@ -62,3 +63,5 @@ jobs:
           python sa17_lab.py "$RUNNER_TEMP/fixtures" --second-reader
           python sa17_catalog.py "$RUNNER_TEMP/fixtures/one_currency.qbw"
           python qbb_lab.py "$RUNNER_TEMP/fixtures"
+          python test_desktop_reports.py "$RUNNER_TEMP/fixtures/one_currency.qbw"
+          python sdk_readback_lab.py "$GITHUB_WORKSPACE/fixture-source" "$RUNNER_TEMP/fixtures"
