@@ -4,13 +4,14 @@ Requires an already configured Windows ODBC DSN. See SA11_VALIDATION.md.
 No database creation, update, recovery, or arbitrary SQL interface.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes as ct
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 
 
@@ -115,7 +116,9 @@ class _Session:
 _IDENTITY = """SELECT PROPERTY('ProductName'), PROPERTY('ProductVersion'),
     DB_PROPERTY('File'), DB_PROPERTY('ReadOnly'), DB_PROPERTY('ConnCount'),
     CONNECTION_PROPERTY('CommNetworkLink'), DB_PROPERTY('DriveType'),
-    DB_PROPERTY('PageSize'), DB_PROPERTY('FileSize')"""
+    DB_PROPERTY('PageSize'), DB_PROPERTY('FileSize'), DB_PROPERTY('FreePages'),
+    DB_PROPERTY('Checksum'), DB_PROPERTY('EncryptionScope'), DB_PROPERTY('Collation'),
+    DB_PROPERTY('NcharCollation')"""
 
 _BASE = """SELECT table_id, table_name, USER_NAME(creator)
     FROM SYS.SYSTAB WHERE table_type = 1"""
@@ -131,17 +134,22 @@ _FIELDS = {
 }
 
 
-def _identity(db, path, pages):
-    row, = db.run(_IDENTITY, 9, 1)
-    product, version, filename, mode, connections, link, drive, size, total = row
+def _identity(db, path, stats):
+    row, = db.run(_IDENTITY, 14, 1)
+    (product, version, filename, mode, connections, link, drive, size, total,
+     free, checksum, scope, collation, nchar) = row
     _require(product == "SQL Anywhere" and re.fullmatch(r"11\.0\.\d+\.\d+", version or ""),
              "wrong_engine")
     _require(mode == "On" and connections == "1" and link == "SharedMemory"
              and drive in ("FIXED", "RAMDISK"), "unverified_local_read_only_session")
     _require(filename and Path(filename).is_absolute() and Path(filename) == path
              and os.path.samefile(path, filename), "wrong_database_file")
-    _require(size == "4096" and total == str(pages), "wrong_database_size")
-    return version
+    _require(size == "4096" and total == str(stats["pages"]), "wrong_database_size")
+    _require(free == str(stats["free_pages"]), "free_page_mismatch")
+    _require(scope == "NONE", "unsupported_encryption_scope")
+    _require(checksum in ("On", "Off") and collation and nchar, "missing_engine_properties")
+    # Compare collation names locally. Never return driver-supplied names.
+    return version, checksum, collation, nchar
 
 
 def _identifier(name):
@@ -172,12 +180,65 @@ def _inventory(db, image):
     return qualified
 
 
+def _column_counts(image, tid):
+    # Bounded batches avoid exceeding the projection limits of either engine.
+    fields = image.ds.schemas[tid]
+    for start in range(0, len(fields), 64):
+        names = [c["name"] for c in fields[start:start + 64]]
+        projection = ", ".join(f"COUNT({_identifier(name)})" for name in names)
+        counts = [0] * len(names)
+        for _, _, row in image.records[tid]:
+            for i, name in enumerate(names):
+                counts[i] += row[name] is not None
+        yield projection, tuple(counts)
+
+
+def _source_stamp(path):
+    _require(not any(Path(str(path) + suffix).exists()
+                     for suffix in ("-wal", "-shm", "-journal")), "source_not_standalone")
+    ident = _file_id(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return ident, digest.hexdigest()
+
+
+def _check_source(source, image):
+    from snapshot_checks import REPORT, check_native_report, tables
+
+    path = Path(source)
+    _require(not path.is_symlink() and not str(path).startswith(("//", "\\\\")),
+             "invalid_source_path")
+    path = path.resolve(strict=True)
+    _require(not str(path).startswith(("//", "\\\\")), "invalid_source_path")
+    stamp = _source_stamp(path)
+    user = {tid: name for tid, name in image.ds.names.items() if name not in image.systems}
+    expected = {name: [c["name"] for c in image.ds.schemas[tid]] for tid, name in user.items()}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        _require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+                 "source_integrity_failed")
+        _require(tables(db) == expected, "source_schema_mismatch")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (REPORT,)).fetchone():
+            _require(not check_native_report(db, expected, exact=True), "source_incomplete")
+        for tid, name in user.items():
+            table = _identifier(name)
+            for projection, counts in _column_counts(image, tid):
+                sql = f"SELECT COUNT(*), {projection} FROM {table}"
+                _require(db.execute(sql).fetchall() == [(len(image.records[tid]), *counts)],
+                         "source_count_mismatch")
+    _require(_source_stamp(path) == stamp, "source_changed")
+    return path, stamp
+
+
 def _validate(db, path, image):
     stats = image.report
-    version = _identity(db, path, stats["pages"])
+    identity = _identity(db, path, stats)
     tables = _inventory(db, image)
     db.run("VALIDATE DATABASE")
-    checked, counted = 0, 0
+    checked, counted, columns = 0, 0, 0
     for tid, table in tables.items():
         # Plain VALIDATE TABLE is the full SQL Anywhere 11 form.
         db.run(f"VALIDATE TABLE {table}")
@@ -185,6 +246,11 @@ def _validate(db, path, image):
             count = len(image.records[tid])
             _require(db.run(f"SELECT COUNT(*) FROM {table}", 1, 1) == [(str(count),)],
                      "row_count_mismatch")
+            for projection, counts in _column_counts(image, tid):
+                sql = f"SELECT {projection} FROM {table}"
+                _require(db.run(sql, len(counts), 1) == [tuple(map(str, counts))],
+                         "column_count_mismatch")
+                columns += len(counts)
             checked += 1
             counted += count
     indexes = 0
@@ -199,8 +265,10 @@ def _validate(db, path, image):
         indexes += 1
     _require((checked, counted, indexes) == (stats["tables"], stats["rows"], stats["indexes"]),
              "incomplete_coverage")
-    _require(_identity(db, path, stats["pages"]) == version, "engine_changed")
-    return {"engine_version": version, "tables_validated": len(tables), "data_tables": checked,
+    _require(_identity(db, path, stats) == identity, "engine_changed")
+    return {"engine_version": identity[0], "page_checksums_enabled": identity[1] == "On",
+            "free_pages": stats["free_pages"], "column_counts_checked": columns,
+            "tables_validated": len(tables), "data_tables": checked,
             "rows_counted": counted, "indexes_validated": indexes}
 
 
@@ -220,7 +288,7 @@ def _file_id(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
-def validate(candidate, dsn, sha256, *, collations=None):
+def validate(candidate, dsn, sha256, *, collations=None, source=None):
     """Only the digest and aggregate evidence leave the local comparison."""
     stage = "invalid_input"
     try:
@@ -249,13 +317,20 @@ def validate(candidate, dsn, sha256, *, collations=None):
                  and r["indexes"] == len(image.tables["ISYSIDX"])
                  and image.tables["ISYSIDX"].keys() == image.tables["ISYSPHYSIDX"].keys(),
                  "insufficient_inventory")
+        if source is not None:
+            stage = "source_verification_failed"
+            source_path, stamp = _check_source(source, image)
         stage = "engine_check_failed"
         with _connect(dsn) as db:
             summary = _validate(db, path, image)
         stage = "candidate_changed"
         _require(_file_id(path) == ident and hashlib.sha256(path.read_bytes()).hexdigest() == sha256,
                  stage)
-        return dict(summary, sha256=sha256, sa11_validation_passed=True, quickbooks_verified=False)
+        if source is not None:
+            stage = "source_changed"
+            _require(_source_stamp(source_path) == stamp, stage)
+        return dict(summary, sha256=sha256, sa11_validation_passed=True, quickbooks_verified=False,
+                    source_schema_counts_checked=source is not None, source_values_verified=False)
     except ValidationError:
         raise
     except Exception:
@@ -272,9 +347,11 @@ def main(argv=None):
     parser.add_argument("--dsn", required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--collations", type=Path)
+    parser.add_argument("--source", type=Path, help="closed synthetic SQLite source snapshot")
     try:
         args = parser.parse_args(argv)
-        result = validate(args.candidate, args.dsn, args.sha256, collations=args.collations)
+        result = validate(args.candidate, args.dsn, args.sha256, collations=args.collations,
+                          source=args.source)
     except ValidationError as exc:
         print(json.dumps(dict(sa11_validation_passed=False, quickbooks_verified=False,
                               error=str(exc))), file=sys.stderr)

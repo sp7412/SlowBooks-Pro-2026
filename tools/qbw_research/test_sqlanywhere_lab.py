@@ -1,5 +1,6 @@
 """Simulated utility calls only. Never invoke a real installed database."""
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -68,6 +69,31 @@ class EngineLabTests(unittest.TestCase):
             self.assertIn("candidate.qbw", config)
             self.assertNotIn(str(self.source), config)
             self.assertFalse(call.kwargs["cwd"].exists())
+
+    def test_candidate_pinned_to_writer_digest(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        for wrong in ("", "0" * 64, digest.upper()):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(lab.LabError, "digest"):
+                lab.probe(self.root, self.source, uid="lab", password="example", sha256=wrong)
+        with self.assertRaisesRegex(lab.LabError, "requires a candidate"):
+            lab.probe(self.root, sha256=digest)
+        self.run.assert_not_called()
+        report = lab.probe(self.root, self.source, uid="lab", password="example", sha256=digest)
+        self.assertTrue(report["expected_digest_checked"])
+        self.assertEqual(report["candidate_sha256"], digest)
+
+    def test_identical_replacement_refused(self):
+        def replace(args, **kwargs):
+            work = kwargs["cwd"] / "candidate.qbw"
+            other = kwargs["cwd"] / "other.qbw"
+            other.write_bytes(work.read_bytes())
+            other.replace(work)
+            return subprocess.CompletedProcess(args, 0)
+
+        self.run.side_effect = replace
+        with self.assertRaisesRegex(lab.LabError, "changed"):
+            lab.probe(self.root, self.source, uid="lab", password="example")
+        self.assertEqual(self.run.call_count, 1)
 
     def test_bad_credentials_rejected_before_execution(self):
         for value in ("", None, "test;DBF=other", 'user" -d', "test\n", "@file"):

@@ -27,6 +27,13 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _stamp(path):
+    st = path.stat()
+    if path.is_symlink() or not path.is_file() or st.st_nlink != 1:
+        raise LabError("expected private single-link database")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, _digest(path)
+
+
 def _geometry(path):
     """Independent comparisons with the research profile, never a parser gate."""
     size = path.stat().st_size
@@ -62,7 +69,7 @@ def _run(tool, directory, options, label):
         raise LabError(label + " returned a failure status")
 
 
-def probe(bin_dir, candidate=None, *, uid=None, password=None):
+def probe(bin_dir, candidate=None, *, uid=None, password=None, sha256=None):
     """Create a fresh engine control, or validate a copy with supplied lab access."""
     root = Path(bin_dir)
     if not root.is_absolute() or not root.is_dir():
@@ -80,7 +87,11 @@ def probe(bin_dir, candidate=None, *, uid=None, password=None):
         if not all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", s)
                    for s in (uid, password)):
             raise LabError("missing or unsupported lab credentials")
-        original = _digest(source)
+        original = _stamp(source)
+        if sha256 is not None and sha256 != original[-1]:
+            raise LabError("candidate digest mismatch")
+    elif sha256 is not None:
+        raise LabError("digest requires a candidate")
     elif uid is not None or password is not None:
         raise LabError("control credentials are generated locally")
     else:
@@ -99,12 +110,12 @@ def probe(bin_dir, candidate=None, *, uid=None, password=None):
         else:
             work = directory / "candidate.qbw"
             shutil.copyfile(source, work)
-            if work.samefile(source) or _digest(work) != original:
+            if work.samefile(source) or _digest(work) != original[-1]:
                 raise LabError("staging failed")
         if work.is_symlink() or not work.is_file():
             raise LabError("missing database")
         geometry = _geometry(work)
-        before = _digest(work)
+        before = _stamp(work)
         # DBF alone could attach to the default local server. Give every
         # invocation its own unpredictable local personal server and database.
         for label, flag in (("table and index validation", ""), ("page ownership", "-d")):
@@ -112,13 +123,15 @@ def probe(bin_dir, candidate=None, *, uid=None, password=None):
             connection = (f"START=dbeng11 -r -xd;ENG={name};DBN={name};DBF={work};"
                           f"UID={uid};PWD={password};ASTOP=YES")
             _run(tools["dbvalid"], directory, f'-c "{connection}" {flag}', label)
-            if work.is_symlink() or _digest(work) != before:
+            if _stamp(work) != before:
                 raise LabError("database changed during validation")
-        if candidate is not None and _digest(source) != original:
+        if candidate is not None and _stamp(source) != original:
             raise LabError("candidate changed during validation")
     return {
         "mode": "engine-created-control" if candidate is None else "synthetic-candidate-copy",
         "geometry": geometry,
+        "candidate_sha256": original[-1] if candidate is not None else None,
+        "expected_digest_checked": sha256 is not None,
         "dbvalid_default_exit": 0, "dbvalid_d_exit": 0,
         "utility_warnings_reviewed": False, "desktop_compatibility_verified": False,
         "postable": False,
@@ -129,15 +142,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
     parser.add_argument("--candidate", type=Path, help="authorized disposable synthetic QBW only")
+    parser.add_argument("--sha256", help="pin candidate to the writer's lowercase SHA-256")
     args = parser.parse_args(argv)
     try:
         if args.candidate:
             if input("Enter SYNTHETIC to confirm this is a disposable lab candidate: ") != "SYNTHETIC":
                 raise LabError("candidate authorization missing")
             report = probe(args.bin_dir, args.candidate, uid=input("Authorized lab user: "),
-                           password=getpass.getpass("Lab password: "))
+                           password=getpass.getpass("Lab password: "), sha256=args.sha256)
         else:
-            report = probe(args.bin_dir)
+            report = probe(args.bin_dir, sha256=args.sha256)
     except (LabError, OSError, EOFError) as exc:
         report = {"failure": str(exc) if isinstance(exc, LabError) else "lab IO failure",
                   "desktop_compatibility_verified": False, "postable": False}
