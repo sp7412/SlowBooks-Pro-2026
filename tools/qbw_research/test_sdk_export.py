@@ -35,6 +35,54 @@ SECOND = replace(SAMPLE, reference="SB0002")
 BATCH = (SAMPLE, SECOND)
 
 
+BASELINE = {"Assets:Bank": 53162, "Sales": -53162}
+
+
+def transfer(call, journal, confirm):
+    ids, _, _ = sdk._transfer_batch(call, (journal,), confirm, BASELINE)
+    return ids[0]
+
+
+def reports(amount="531.62", *, sheet=None, profit=None):
+    tree = ET.fromstring(response())
+    report = tree.find(
+        "./QBXMLMsgsRs/GeneralSummaryReportQueryRs[@requestID='2']/ReportRet"
+    )
+    report.find("NumRows").text = "3"
+    report.find("NumColumns").text = "3"
+    report.remove(report.find("ReportData"))
+    ET.SubElement(report, "ColDesc", colID="3", dataType="AMTTYPE")
+    for col, role in zip(
+        report.findall("ColDesc"), ("Label", "Debit", "Credit"), strict=True
+    ):
+        ET.SubElement(col, "ColType").text = role
+    data = ET.SubElement(report, "ReportData")
+    for n, (name, columns) in enumerate(
+        (("Assets:Bank", ("2",)), ("Sales", ("3",)), ("TOTAL", ("2", "3"))), 1
+    ):
+        row = ET.SubElement(data, "TotalRow" if n == 3 else "DataRow", rowNumber=str(n))
+        ET.SubElement(
+            row, "RowData", rowType="label" if n == 3 else "account", value=name
+        )
+        ET.SubElement(row, "ColData", colID="1", value=name)
+        for key in columns:
+            ET.SubElement(row, "ColData", colID=key, value=amount)
+    for index, value in enumerate((sheet, profit), 3):
+        statement = tree.find(
+            f"./QBXMLMsgsRs/GeneralSummaryReportQueryRs[@requestID='{index}']/ReportRet"
+        )
+        for col, role in zip(
+            statement.findall("ColDesc"), ("Label", "Amount"), strict=True
+        ):
+            ET.SubElement(col, "ColType").text = role
+        row = statement.find("./ReportData/DataRow")
+        row.tag = "TotalRow"
+        row.find("RowData").attrib.update(rowType="label", value="Net Income")
+        row.find("ColData[@colID='1']").set("value", "Net Income")
+        row.find("ColData[@colID='2']").set("value", value or amount)
+    return ET.tostring(tree, encoding="unicode")
+
+
 class Fake:
     def __init__(self):
         self.added = []
@@ -47,12 +95,13 @@ class Fake:
         self.second_reopened = None
         self.late_match = False
         self.active = "true"
+        self.names = {"100-ABC": "Assets:Bank", "200-ABC": "Sales"}
         self.automatic = "false"
         self.calls = []
         self.reports = [
-            response(),
-            response().replace("531.62", "543.94"),
-            response().replace("531.62", "543.94"),
+            reports(),
+            reports("543.94"),
+            reports("543.94"),
         ]
 
     def call(self, xml):
@@ -66,7 +115,7 @@ class Fake:
         elif request.tag == "AccountQueryRq":
             account = request.findtext("ListID")
             kind = {"100-ABC": "Bank", "200-ABC": "Income"}[account]
-            body = f"<AccountRet><ListID>{account}</ListID><AccountType>{kind}</AccountType><IsActive>{self.active}</IsActive></AccountRet>"
+            body = f"<AccountRet><ListID>{account}</ListID><FullName>{self.names[account]}</FullName><AccountType>{kind}</AccountType><IsActive>{self.active}</IsActive></AccountRet>"
         elif request.tag == "JournalEntryAddRq":
             self.added.append(request)
             body = ROW
@@ -128,9 +177,7 @@ class ExportTests(unittest.TestCase):
         self.fake = Fake()
 
     def test_exact_journal(self):
-        self.assertEqual(
-            sdk._transfer(self.fake.call, SAMPLE, lambda _: "POST"), "TX-1"
-        )
+        self.assertEqual(transfer(self.fake.call, SAMPLE, lambda _: "POST"), "TX-1")
         self.assertEqual(len(self.fake.added), 1)
         add = self.fake.added[0][0]
         self.assertEqual(
@@ -158,9 +205,9 @@ class ExportTests(unittest.TestCase):
             with self.subTest(key=key), patch.object(
                 self.fake, key, value
             ), self.assertRaises(sdk.ValidationError):
-                sdk._transfer(self.fake.call, SAMPLE, lambda _: "POST")
+                transfer(self.fake.call, SAMPLE, lambda _: "POST")
         with self.assertRaises(sdk.ValidationError):
-            sdk._transfer(self.fake.call, SAMPLE, lambda _: "")
+            transfer(self.fake.call, SAMPLE, lambda _: "")
         self.assertFalse(self.fake.added)
 
     def test_readback_must_be_exact_never_retry(self):
@@ -177,16 +224,14 @@ class ExportTests(unittest.TestCase):
             fake = Fake()
             fake.row = bad
             with self.assertRaises(sdk.ValidationError):
-                sdk._transfer(fake.call, SAMPLE, lambda _: "POST")
+                transfer(fake.call, SAMPLE, lambda _: "POST")
             self.assertEqual(len(fake.added), 1)
 
     def test_readback_is_exact_under_low_decimal_precision(self):
         # The debit must stay 12.32, even if 12.32 * 100 would round to 1230.
         with localcontext() as ctx:
             ctx.prec = 3
-            self.assertEqual(
-                sdk._transfer(self.fake.call, SAMPLE, lambda _: "POST"), "TX-1"
-            )
+            self.assertEqual(transfer(self.fake.call, SAMPLE, lambda _: "POST"), "TX-1")
 
         journal = replace(
             SAMPLE,
@@ -224,8 +269,24 @@ class ExportTests(unittest.TestCase):
             return "POST 2"
 
         with self.assertRaisesRegex(sdk.ValidationError, "inactive target"):
-            sdk._transfer_batch(self.fake.call, BATCH, confirm)
+            sdk._transfer_batch(self.fake.call, BATCH, confirm, BASELINE)
         self.assertEqual(self.fake.added, [])
+
+    def test_refuse_renamed_account_after_review(self):
+        def confirm(prompt):
+            self.fake.names["100-ABC"] = "Different"
+            return "POST"
+
+        with self.assertRaisesRegex(sdk.ValidationError, "renamed"):
+            transfer(self.fake.call, SAMPLE, confirm)
+        self.assertFalse(self.fake.added)
+
+    def test_missing_or_ambiguous_mapping_prevents_dispatch(self):
+        for name in ("Assets:Missing", "sales", "Sales"):
+            self.fake.names["100-ABC"] = name
+            with self.subTest(name=name), self.assertRaises(sdk.ValidationError):
+                transfer(self.fake.call, SAMPLE, lambda _: "POST")
+        self.assertFalse(self.fake.added)
 
     def test_response_envelope(self):
         for bad in (
@@ -237,7 +298,7 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(sdk.ValidationError):
                 sdk._send(lambda _: bad, "JournalEntryQuery", absent=True)
 
-    def _publish(self, scenario, journals=SAMPLE):
+    def _publish(self, scenario, journals=SAMPLE, native=False):
         f = self.fake
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -272,7 +333,7 @@ class ExportTests(unittest.TestCase):
             "builtins.input", confirm
         ):
             try:
-                result = sdk._publish(journals, source, dest)
+                result = sdk._publish(journals, source, dest, native_readback=native)
             finally:
                 self.assertEqual(source.read_bytes(), b"original")
                 self.assertTrue(f.closed and f.ended)
@@ -286,8 +347,22 @@ class ExportTests(unittest.TestCase):
     def test_reopen_and_publication(self):
         result = self._publish("ok")
         self.assertFalse(result["native_writer_verified"])
+        self.assertTrue(result["trial_balance_deltas_verified"])
+        self.assertTrue(result["net_income_deltas_verified"])
         self.assertEqual(len(self.fake.added), 1)
         self.assertEqual(self.fake.reads, 2)
+
+    def test_native_mismatch_blocks_publication(self):
+        with patch("sdk_readback.project", return_value=()) as read, patch(
+            "sdk_readback.expected"
+        ), patch(
+            "sdk_readback.check", side_effect=sdk.ValidationError("mismatch")
+        ), self.assertRaises(
+            sdk.ValidationError
+        ):
+            self._publish("native failure", native=True)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(len(self.fake.added), 1)
 
     def test_wrong_company(self):
         with self.assertRaises(sdk.ValidationError):
@@ -301,12 +376,38 @@ class ExportTests(unittest.TestCase):
         self.assertFalse(self.fake.added)
 
     def test_heading_change_only(self):
-        self.fake.reports[1] = response().replace("TrialBalance", "new title")
+        self.fake.reports[1] = reports().replace("TrialBalance", "new title")
         with self.assertRaises(sdk.ValidationError):
             self._publish("heading")
 
+    def test_balanced_but_wrong_amount_or_account_rejected(self):
+        for xml in (
+            reports("543.93", sheet="543.94", profit="543.94"),
+            reports("543.94").replace("Sales", "Other"),
+        ):
+            self.fake = Fake()
+            self.fake.reports[1:] = [xml] * 2
+            with self.subTest(), self.assertRaises(sdk.ValidationError):
+                self._publish("wrong balance")
+            self.assertEqual(len(self.fake.added), 1)
+            self.assertEqual(self.fake.reads, 1)
+
+    def test_correct_trial_balance_wrong_net_income_blocks_publication(self):
+        for which in ("sheet", "profit"):
+            self.fake = Fake()
+            self.fake.reports[1:] = [reports("543.94", **{which: "543.95"})] * 2
+            with self.subTest(which=which), self.assertRaises(sdk.ValidationError):
+                self._publish("wrong net income")
+            self.assertEqual(self.fake.reads, 1)
+
+    def test_wrong_baseline_account_blocks_dispatch(self):
+        self.fake.reports[0] = reports().replace("Assets:Bank", "Other:Bank")
+        with self.assertRaises(sdk.ValidationError):
+            self._publish("missing account")
+        self.assertEqual(self.fake.added, [])
+
     def test_persistence(self):
-        self.fake.reports[2] = response()
+        self.fake.reports[2] = reports()
         with self.assertRaises(sdk.ValidationError):
             self._publish("reverted")
 
@@ -315,6 +416,7 @@ class ExportTests(unittest.TestCase):
             self._publish("race")
 
     def test_batch_publication_and_reopen(self):
+        self.fake.reports[1:] = [reports("556.26")] * 2
         result = self._publish("ok", BATCH)
         self.assertEqual((result["journals"], result["splits"]), (2, 6))
         self.assertEqual(self.fake.reads, 4)
@@ -330,7 +432,9 @@ class ExportTests(unittest.TestCase):
     def test_batch_requires_count_and_unique_refs(self):
         for journals in (BATCH, (SAMPLE, SAMPLE), ()):
             with self.assertRaises(sdk.ValidationError):
-                sdk._transfer_batch(self.fake.call, journals, lambda _: "POST")
+                sdk._transfer_batch(
+                    self.fake.call, journals, lambda _: "POST", BASELINE
+                )
         self.assertEqual(self.fake.added, [])
 
     def test_batch_late_conflict_never_retries_or_publishes(self):
@@ -347,6 +451,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(self.fake.reads, 1)
 
     def test_batch_reopen_detects_changed_last_journal(self):
+        self.fake.reports[1:] = [reports("556.26")] * 2
         self.fake.second_reopened = (
             ROW.replace("TX-1", "TX-2")
             .replace(SAMPLE.reference, SECOND.reference)

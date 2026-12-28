@@ -332,15 +332,12 @@ def _readback(call, journal, txn):
     _verify(msg, journal, txn)
 
 
-def _transfer(call, journal, confirm):
-    return _transfer_batch(call, (journal,), confirm)[0]
-
-
 def _absent(call, journal):
     _send(call, "JournalEntryQuery", [("RefNumber", journal.reference)], absent=True)
 
 
 def _check_targets(call, targets):
+    names = {}
     for target, kind in targets.items():
         msg = _send(call, "AccountQuery", [("ListID", target)])
         a = _one(msg, "AccountRet")
@@ -352,9 +349,15 @@ def _check_targets(call, targets):
             and a.find("SpecialAccountType") is None,
             "unsupported or inactive target",
         )
+        names[target] = _text(a, "FullName")
+    require(
+        len({name.casefold() for name in names.values()}) == len(names),
+        "ambiguous target account names",
+    )
+    return names
 
 
-def _transfer_batch(call, journals, confirm):
+def _transfer_batch(call, journals, confirm, baseline, native=None):
     count = len(journals)
     require(
         1 <= count <= MAX_JOURNALS and len({j.reference for j in journals}) == count,
@@ -366,7 +369,16 @@ def _transfer_batch(call, journals, confirm):
             require(
                 targets.setdefault(target, kind) == kind, "conflicting account mapping"
             )
-    _check_targets(call, targets)
+    names = _check_targets(call, targets)
+    require(set(names.values()) <= baseline.keys(), "missing trial balance target")
+    if native is not None:
+        import sdk_readback
+
+        native_plan = sdk_readback.expected(native, journals, names)
+    expected = baseline.copy()
+    for journal in journals:
+        for side, target, cents in journal.lines:
+            expected[names[target]] += cents if side == "Debit" else -cents
     for journal in journals:
         _absent(call, journal)
     approval = "POST" if count == 1 else f"POST {count}"
@@ -378,7 +390,7 @@ def _transfer_batch(call, journals, confirm):
         "edit declined",
     )
     # Review can take time. Recheck the entire map before the first write.
-    _check_targets(call, targets)
+    require(_check_targets(call, targets) == names, "target renamed after review")
     ids = []
     for journal in journals:
         # Recheck after operator review and any preceding edits. No retries,
@@ -392,7 +404,7 @@ def _transfer_batch(call, journals, confirm):
         )
         _readback(call, journal, txn)
         ids.append(txn)
-    return tuple(ids)
+    return tuple(ids), expected, native_plan if native is not None else None
 
 
 def _identity(work, identity):
@@ -440,19 +452,36 @@ def _session(work, identity):
 
 
 def _reports(call, scope):
+    from desktop_reports import _rows
+
     raw = call(desktop._request(scope))
     checked = desktop._parse(raw, scope)
     # A changed report heading alone must never count as an edit.
-    report = ET.fromstring(raw).find(
+    root = ET.fromstring(raw)
+    report = root.find(
         "./QBXMLMsgsRs/GeneralSummaryReportQueryRs[@requestID='2']/ReportRet"
     )
     checked["trial_amounts"] = desktop._report(report, "Accrual", "TrialBalance", True)[
         "monetary_sha256"
     ]
+    rows = _rows(report, trial=True)
+    checked["balances"] = {
+        name: debit - credit
+        for name, (debit, credit) in rows.items()
+        if name != "TOTAL"
+    }
+    checked["income"] = {}
+    for index, statement in enumerate(desktop.REPORTS[1:], 3):
+        node = root.find(
+            f"./QBXMLMsgsRs/GeneralSummaryReportQueryRs[@requestID='{index}']/ReportRet"
+        )
+        statement_rows = _rows(node, trial=False)
+        require("Net Income" in statement_rows, "missing net income")
+        checked["income"][statement] = statement_rows["Net Income"][0]
     return checked
 
 
-def _trial(work, journals, confirm):
+def _trial(work, journals, confirm, native=None):
     identity = work.stat()
     scope = desktop._scope(
         journals[0].day.isoformat(), journals[-1].day.isoformat(), "Accrual"
@@ -471,12 +500,32 @@ def _trial(work, journals, confirm):
     clean("Open")
     with _session(work, identity) as call:
         before = _reports(call, scope)
-        ids = _transfer_batch(call, journals, confirm)
+        ids, expected, plan = _transfer_batch(
+            call, journals, confirm, before["balances"], native
+        )
         after = _reports(call, scope)
     require(
         before["host"] == after["host"]
-        and before["trial_amounts"] != after["trial_amounts"],
-        "expected a trial balance change",
+        and before["trial_amounts"] != after["trial_amounts"]
+        and after["balances"] == expected,
+        "unexpected trial balance effects",
+    )
+    # All allowed non-bank targets are income or expense accounts. A debit
+    # to either reduces income, a credit increases it. Both statements must
+    # reflect the entire batch, so cross-year closing effects are unsupported.
+    kinds = {target: kind for journal in journals for target, kind in journal.accounts}
+    income_delta = sum(
+        cents if side == "Credit" else -cents
+        for journal in journals
+        for side, target, cents in journal.lines
+        if kinds[target] != "Bank"
+    )
+    require(
+        all(
+            after["income"][name] - value == income_delta
+            for name, value in before["income"].items()
+        ),
+        "unexpected net income effects",
     )
     clean("Close and reopen")
     with _session(work, identity) as call:
@@ -489,6 +538,7 @@ def _trial(work, journals, confirm):
         "closed and reconciled copy required",
     )
     _identity(work, identity)
+    return plan
 
 
 def _local(path):
@@ -532,7 +582,9 @@ def export_lab(db, end, accounts, source, destination):
     return _publish(journal, source, destination)
 
 
-def export_batch_lab(db, start, end, accounts, source, destination, *, reviewed):
+def export_batch_lab(
+    db, start, end, accounts, source, destination, *, reviewed, native_readback=False
+):
     """Require exact operator-reviewed source projection before opening Desktop."""
     journals = prepare_batch(db, start, end, accounts)
     require(
@@ -542,10 +594,10 @@ def export_batch_lab(db, start, end, accounts, source, destination, *, reviewed)
     require(os.name == "nt", "Windows Desktop lab required")
     _local(Path(source))
     _local(Path(destination))
-    return _publish(journals, source, destination)
+    return _publish(journals, source, destination, native_readback=native_readback)
 
 
-def _publish(journal, source, destination):
+def _publish(journal, source, destination, *, native_readback=False):
     journals = (journal,) if isinstance(journal, Journal) else journal
     base, dest = desktop._source(source), Path(destination)
     require(
@@ -568,7 +620,17 @@ def _publish(journal, source, destination):
         shutil.copyfile(base, work)
         require(_digest(work) == original and not work.samefile(base), "copy mismatch")
         try:
-            _trial(work, journals, input)
+            native = None
+            if native_readback:
+                import sdk_readback
+
+                native = sdk_readback.project(work)
+                require(_digest(work) == original, "changed baseline")
+            plan = _trial(work, journals, input, native)
+            _closed(work)
+            saved = _digest(work)
+            if native_readback:
+                sdk_readback.check(native, sdk_readback.project(work), plan)
             _closed(work)
             _closed(base)
         except Exception:
@@ -576,7 +638,7 @@ def _publish(journal, source, destination):
                 "SDK trial refused or incomplete. Close and discard the trial. Never retry it."
             ) from None
         require(
-            _digest(base) == original and _digest(work) != original,
+            _digest(base) == original and _digest(work) == saved != original,
             "unexpected source or output digest",
         )
         os.link(work, dest)
@@ -586,7 +648,10 @@ def _publish(journal, source, destination):
         splits=sum(len(j.lines) for j in journals),
         sdk_readback=True,
         report_persistence=True,
+        trial_balance_deltas_verified=True,
+        net_income_deltas_verified=True,
         verify_data_operator_confirmed=True,
+        native_projection_checked=native_readback,
         native_writer_verified=False,
         whole_company_export=False,
     )
