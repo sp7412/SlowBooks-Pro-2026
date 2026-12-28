@@ -77,3 +77,23 @@ After a clean engine trial, use `--acceptance` on **both** captures above with n
 5. Compare the two captures. Both pre-edit and post-edit report sets must match across companies. Retain the private transaction plan and external reconciliation output for review.
 
 The operator attests to Verify Data, the edit, persistence and native reconciliation. JSON cannot prove those actions. The SDK evidence covers report equality, without proving individual document identities, aging or transaction links. Mixed basic and controlled-edit evidence is rejected. A successful comparison leaves production compatibility and posting disabled.
+
+## Closed SA17 readback
+
+For **authorized synthetic inputs only**, install the pinned [SA17 dependencies](SA17.md) on Python 3.12 and enable the experimental preview. The pinned sa17 and qbw releases list Windows x64 ABI3 wheels. Installation, COM registration and actual file acceptance must still be checked on the licensed computer. Keep the lab directory and temporary storage private.
+
+For a read-only trial, add `--native-reopen` to both capture commands. Supply absolute local fixed-drive QBW paths. After the second Verify Data and final close, the tool requires exclusive read access and compares the original to the disposable copy before cleanup. A mismatch stops capture. This option is mutually exclusive with `--acceptance`, which deliberately changes the books. The comparison command requires the same mode on both sides. Each readback checks persistence within its own file. Cross-company equivalence still requires separate tests.
+
+For an operator-restored QBB, compare the original backup company stream with the closed QBW saved by Desktop. Run the restore separately in an isolated authorized lab. The comparator never invokes a restore, opens the live company or writes either input.
+
+```powershell
+$env:SLOWBOOKS_QBW_PREVIEW = "1"
+python desktop_readback.py C:\PrivateLab\Example.qbb C:\PrivateLab\Restored.qbw
+python quickbooks_validation.py capture candidate C:\PrivateLab\Restored.qbw candidate.json --start 2024-01-01 --end 2024-12-31 --basis Accrual --native-reopen
+```
+
+Either comparator input can be a QBW or a [supported QBB](QBB_IMPORT.md). The same 64 MiB input bound and single-currency [migration profile](MIGRATION_STAGE.md) apply. Exit 0 indicates equality of the compared data, 1 an incomplete comparison and 2 decoded differences. The aggregate JSON identifies identical input bytes, excluded auxiliary stream counts, mismatched table counts and missing or additional records. A changed row counts once in each direction. There is no guessed row identity. Source file paths, names, amounts and identifiers stay out of the JSON.
+
+Each private snapshot must pass the structural catalog walk and accounting checks. The comparator uses table IDs, names, ordered column descriptors and all fields exposed by the pinned sa17 row API. Length-prefixed type tags distinguish NULL, booleans, integers, floating-point bit patterns, bytes and exact strings including numeric and temporal strings. SQLite counts repetitions of each encoded row. Scan order may change. The comparison also covers the staged accounts and ending balances, journals including their ordered splits, parties, items, documents and application edges. No record is excluded because it looks like volatile metadata. Legitimate updates to audit rows, IDs or catalog counters can therefore block equality and require investigation.
+
+The two reads share a decoder. Equality cannot detect a systematic omission by that decoder, prove physical index correctness, validate auxiliary streams, or establish Desktop acceptance. Use [independent financial reports](DESKTOP_REPORTS.md) and [SDK journal readback](SDK_EXPORT.md) separately. Keep all evidence private.

@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import zlib
 
+import desktop_readback
 import qbb_import
 from test_qbb_import import wrap
 
@@ -186,6 +187,10 @@ def run(fixtures):
             check(after["state"] == "discarded" and len(after["audit"]) == 2)
             with closing(sqlite3.connect(stage.as_uri() + "?mode=ro", uri=True)) as db:
                 check(db.execute("SELECT count(*) FROM records").fetchone() == (0,))
+            comparison = desktop_readback.compare(source, dest)
+            check(comparison["matching"] and not comparison["identical_input_bytes"])
+            check(comparison["reference"]["auxiliary_streams_excluded"] == 2)
+            check(comparison["candidate"]["cells"] == 47081)
             check(source.read_bytes() == contents and dest.read_bytes() == data)
         for invalid in ("damaged_books.qbw", "books.qbw", "not_a_company.db"):
             source.write_bytes(wrap((fixtures / invalid).read_bytes()))
@@ -198,6 +203,7 @@ def run(fixtures):
                 raise ValueError("invalid fixture reached staging")
     return dict(
         compound_variants=2,
+        closed_readbacks=2,
         company_bytes=len(data),
         stage_rollbacks=2,
         rejected_fixtures=3,

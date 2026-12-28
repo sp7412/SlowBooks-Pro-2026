@@ -52,7 +52,9 @@ def _scope(start, end, basis):
 
 
 def _names(scope):
-    return REPORTS + SUPPLEMENTAL if scope.get("acceptance") else REPORTS
+    if scope.get("acceptance"):
+        return REPORTS + SUPPLEMENTAL
+    return REPORTS + SUPPLEMENTAL[:2] if scope.get("parties") else REPORTS
 
 
 def _request(scope):
@@ -215,7 +217,7 @@ def _source(path):
     return path
 
 
-def capture(source, role, start, end, basis, *, confirm=input, acceptance=False):
+def capture(source, role, start, end, basis, *, confirm=input, acceptance=False, native_reopen=False):
     """Capture before/after reports on a disposable copy only.
 
     The original remains closed and is checked before and after. Opening a
@@ -226,9 +228,18 @@ def capture(source, role, start, end, basis, *, confirm=input, acceptance=False)
     scope = _scope(start, end, basis)
     if acceptance:
         scope["acceptance"] = True
+    if native_reopen:
+        import desktop_readback
+        from sdk_export import _local, _closed
+        require(not acceptance, "read-only Desktop trial required")
+        desktop_readback.stage._enabled()
+        _local(source)
+        _closed(source)
     original = _digest(source)
     with tempfile.TemporaryDirectory(prefix="qbw-validation-") as temp:
         work = Path(temp) / "Validation.qbw"
+        if native_reopen:
+            _local(work)
         shutil.copyfile(source, work)
         require(_digest(work) == original and not work.samefile(source), "copy verification failed")
         identity = work.stat()
@@ -263,6 +274,13 @@ def capture(source, role, start, end, basis, *, confirm=input, acceptance=False)
                             "transaction persistence was not confirmed")
         require(confirm("Close the disposable company in QuickBooks. Enter CLOSED: ") == "CLOSED",
                 "closing the disposable company was not confirmed")
+        if native_reopen:
+            require(not work.is_symlink() and os.path.samestat(identity, work.stat()),
+                    "staged company was replaced")
+            _closed(work)
+            _closed(source)
+            readback = desktop_readback.compare(source, work)
+            require(readback["matching"], "closed file readback differs")
         if acceptance:
             require(not work.is_symlink() and os.path.samestat(identity, work.stat()),
                     "staged company was replaced")
@@ -277,6 +295,8 @@ def capture(source, role, start, end, basis, *, confirm=input, acceptance=False)
     extra = ({"after_edit_reports": after_edit["reports"],
               "saved_transaction_operator_confirmed": True,
               "native_reconciliation_operator_confirmed": True} if acceptance else {})
+    if native_reopen:
+        extra["closed_readback"] = readback
     return {"format": ACCEPTANCE_FORMAT if acceptance else FORMAT, **extra,
             "role": role, "source_sha256": original, "scope": scope,
             "verify_data_operator_confirmed_twice": True, "reopen_operator_confirmed": True,
@@ -301,6 +321,21 @@ def _validate_evidence(item, source, role):
             and all(isinstance(v, str) and v.strip() for v in host.values()),
             "incomplete QuickBooks version evidence")
     _validate_reports(item.get("reports"), scope)
+    if "closed_readback" in item:
+        from desktop_readback import KINDS
+        check = item["closed_readback"]
+        require(not acceptance and isinstance(check, dict) and
+                check.get("format") == "sa17-closed-readback-v1" and
+                check.get("matching") is True and check.get("engine_verified") is False and
+                check.get("desktop_verified") is False and check.get("postable") is False and
+                check.get("reference") == check.get("candidate") and
+                isinstance(check.get("reference"), dict) and
+                all(type(check["reference"].get(k)) is int and check["reference"][k] > 0
+                    for k in ("tables", "rows", "cells", "posting_lines")) and
+                check.get("differences") == {
+                    k: dict(missing=0, additional=0, **({"affected_tables": 0}
+                            if k in ("schema", "row") else {}))
+                    for k in ("schema", "row", *KINDS)}, "invalid native reopen evidence")
     if acceptance:
         require(item.get("saved_transaction_operator_confirmed") is True and
                 item.get("native_reconciliation_operator_confirmed") is True,
@@ -335,11 +370,13 @@ def compare(reference, candidate, reference_evidence, candidate_evidence):
             "reference and candidate have identical bytes")
     for key in ("scope", "host", "reports"):
         require(reference_evidence[key] == candidate_evidence[key], key + " differ")
+    native = "closed_readback" in candidate_evidence
+    require(native == ("closed_readback" in reference_evidence), "different reopen checks")
     edited = candidate_evidence["format"] == ACCEPTANCE_FORMAT
     if edited:
         require(reference_evidence["after_edit_reports"] == candidate_evidence["after_edit_reports"],
                 "reports differ after edit")
-    return {"matching_reports": len(candidate_evidence["reports"]),
+    return {"closed_readback_checked": native, "matching_reports": len(candidate_evidence["reports"]),
             "matching_cells": sum(v["cells"] for v in candidate_evidence["reports"].values()),
             "verify_data": "operator-confirmed", "reopen": "operator-confirmed",
             "evidence_origin_authenticated": False, "edit_save_tested": edited,
@@ -369,7 +406,10 @@ def main(argv=None):
     live.add_argument("--start", required=True)
     live.add_argument("--end", required=True)
     live.add_argument("--basis", choices=("Accrual", "Cash"), required=True)
-    live.add_argument("--acceptance", action="store_true",
+    mode = live.add_mutually_exclusive_group()
+    mode.add_argument("--native-reopen", action="store_true",
+                      help="require exact closed SA17 decoded rows after read-only reopen")
+    mode.add_argument("--acceptance", action="store_true",
                       help="require subledgers, an operator edit and native reconciliation")
     offline = commands.add_parser("compare")
     for name in ("reference", "candidate", "reference_evidence", "candidate_evidence"):
@@ -382,7 +422,7 @@ def main(argv=None):
             require(dest.suffix.lower() == ".json" and not os.path.lexists(dest),
                     "expected a new JSON evidence file")
             data = capture(args.source, args.role, args.start, args.end, args.basis,
-                           acceptance=args.acceptance)
+                           acceptance=args.acceptance, native_reopen=args.native_reopen)
             with dest.open("x", encoding="utf-8") as f:
                 json.dump(data, f, sort_keys=True)
             print("Recorded local evidence from interactive query sessions.")
